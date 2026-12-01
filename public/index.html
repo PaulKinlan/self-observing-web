@@ -286,6 +286,77 @@
       </div>
     </section>
 
+    <section class="dev-blueprint" aria-label="Developer code and future of web development blueprint">
+      <div class="blueprint-header">
+        <span class="blueprint-eyebrow">Developer Code &amp; Future of Web Development</span>
+        <h2>What You Actually Write With This Pattern</h2>
+        <p class="blueprint-intro">Capturing transient main-thread animation stalls, layout shifts, CSP violations, and failed <code>fetch()</code> calls inside a bounded client ring buffer that exports a deterministic JSON fault bundle.</p>
+      </div>
+      <div class="blueprint-compare">
+        <div class="blueprint-col">
+          <span class="blueprint-col-label blueprint-label-today">Today's pattern (the friction)</span>
+          <pre class="code-view blueprint-code" tabindex="0"><code>// Manual post-mortem debugging workflow (today)
+1. User reports "the UI froze and a save request failed."
+2. Developer asks for DevTools Console screenshots and a HAR export.
+3. Transient Long Animation Frames (&gt;50ms) and CLS displacements
+   have already vanished before DevTools was opened.
+4. Client logs have no link to HTTP 500 requestId payloads or
+   Content-Security-Policy violation reports.</code></pre>
+        </div>
+        <div class="blueprint-col">
+          <span class="blueprint-col-label blueprint-label-future">With this pattern (what you author)</span>
+          <pre class="code-view blueprint-code" tabindex="0"><code>// Native observer pipeline (public/app.js + public/lib/fault-bundle.js)
+const ringBuffer = createRingBuffer(64);
+
+new PerformanceObserver((list) =&gt; {
+  for (const entry of list.getEntries()) {
+    const ev = classifyPerformanceEntry(entry);
+    if (ev) ringBuffer.push(ev);
+  }
+}).observe({ type: "long-animation-frame", buffered: true });
+
+new ReportingObserver((reports) =&gt; handleReportingObserverBatch(reports), {
+  types: ["csp-violation", "deprecation", "intervention"],
+  buffered: true,
+}).observe();
+
+const bundle = buildFaultBundle({ buffer: ringBuffer, url: location.href, featureSupport });</code></pre>
+        </div>
+      </div>
+      <details class="blueprint-details" open>
+        <summary>Core Plumbing Required Today (Browser + Edge / Protocol Contract)</summary>
+        <pre class="code-view blueprint-code" tabindex="0"><code>// public/app.js: buffered PerformanceObserver + fetch() wrapper + edge Reporting-Endpoints
+new PerformanceObserver((list) =&gt; {
+  for (const entry of list.getEntries()) recordTelemetry(classifyPerformanceEntry(entry));
+}).observe({ type: "layout-shift", buffered: true });
+window.addEventListener("securitypolicyviolation", handleCspViolationEvent);
+
+const nativeFetch = window.fetch.bind(window);
+window.fetch = async (input, init) =&gt; {
+  const res = await nativeFetch(input, init);
+  if (res.status &gt;= 400) recordTelemetry(classifyFetchOutcome({ url: res.url, status: res.status }));
+  return res;
+};
+// Edge Worker (src/worker.ts) emits strict CSP + Reporting-Endpoints:
+// Content-Security-Policy: ... style-src 'self'; ... report-to csp-endpoint;
+// Reporting-Endpoints: csp-endpoint="/api/report-collector"</code></pre>
+      </details>
+      <div class="blueprint-shifts">
+        <div class="blueprint-shift-card">
+          <span class="blueprint-shift-label">What disappears</span>
+          <p>Manually reproducing transient stalls or pasting DevTools screenshots into issue trackers without structured frame, shift, or request context.</p>
+        </div>
+        <div class="blueprint-shift-card">
+          <span class="blueprint-shift-label">What becomes explicit</span>
+          <p><code>PerformanceObserver</code> subscriptions (<code>long-animation-frame</code>, <code>layout-shift</code>, <code>resource</code>), <code>ReportingObserver</code> CSP batches under <code>style-src 'self'</code>, and deterministic <code>buildFaultBundle()</code> serialization.</p>
+        </div>
+        <div class="blueprint-shift-card">
+          <span class="blueprint-shift-label">Platform gaps remaining</span>
+          <p><code>long-animation-frame</code> and <code>ReportingObserver</code> remain Chromium-centric (requiring <code>longtask</code> and <code>securitypolicyviolation</code> fallbacks), and <code>window.fetch</code> still requires wrapping because no passive FetchObserver exists.</p>
+        </div>
+      </div>
+    </section>
+
     <section aria-labelledby="inspector-heading" class="section-block">
       <div class="section-head">
         <h2 id="inspector-heading">Code &amp; Fault Bundle Inspector</h2>
