@@ -293,29 +293,52 @@ test("Worker handles GET /, GET /api/fault/500, GET /api/fault/slow, and POST /a
       async fetch() {
         return new Response("<!doctype html><html><body>ok</body></html>", {
           status: 200,
-          headers: { "Content-Type": "text/html; charset=utf-8" },
+          headers: {
+            "Content-Type": "text/html; charset=utf-8",
+            "X-Frame-Options": "DENY",
+          },
         });
       },
     },
   };
 
-  // GET /
-  const docRes = await handleWorkerRequest(
-    new Request("https://self-observing-web.test/"),
-    mockEnv
-  );
-  assert.equal(docRes.status, 200);
-  const csp = docRes.headers.get("content-security-policy") || "";
-  assert.match(csp, /connect-src 'self'/);
-  assert.match(csp, /img-src 'self' data:/);
-  assert.match(
-    csp,
-    /frame-ancestors 'self' https:\/\/aifoc\.us https:\/\/\*\.aifoc\.us http:\/\/localhost:\* http:\/\/127\.0\.0\.1:\*/
-  );
-  assert.equal(
-    docRes.headers.get("reporting-endpoints"),
-    'csp-endpoint="/api/report-collector"'
-  );
+  // GET / and /index.html both get CSP, Reporting-Endpoints, no-cache, and no X-Frame-Options
+  for (const docPath of ["/", "/index.html"]) {
+    const docRes = await handleWorkerRequest(
+      new Request(`https://self-observing-web.test${docPath}`),
+      mockEnv
+    );
+    assert.equal(docRes.status, 200);
+    const csp = docRes.headers.get("content-security-policy") || "";
+    assert.match(csp, /connect-src 'self'/);
+    assert.match(csp, /img-src 'self' data:/);
+    assert.match(
+      csp,
+      /frame-ancestors 'self' https:\/\/aifoc\.us https:\/\/\*\.aifoc\.us http:\/\/localhost:\* http:\/\/127\.0\.0\.1:\*/
+    );
+    assert.equal(
+      docRes.headers.get("reporting-endpoints"),
+      'csp-endpoint="/api/report-collector"'
+    );
+    assert.equal(docRes.headers.get("cache-control"), "no-cache");
+    assert.equal(docRes.headers.get("x-frame-options"), null);
+  }
+
+  for (const assetPath of [
+    "/styles.css",
+    "/app.js",
+    "/lib/fault-bundle.js",
+    "/lib/syntax-highlight.js",
+  ]) {
+    const assetRes = await handleWorkerRequest(
+      new Request(`https://self-observing-web.test${assetPath}`),
+      mockEnv
+    );
+    assert.equal(assetRes.status, 200);
+    assert.equal(assetRes.headers.get("cache-control"), "no-cache");
+    assert.equal(assetRes.headers.get("x-frame-options"), null);
+    assert.equal(assetRes.headers.get("x-content-type-options"), "nosniff");
+  }
 
   // GET /api/fault/500
   const fault500Res = await handleWorkerRequest(

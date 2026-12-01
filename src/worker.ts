@@ -86,8 +86,10 @@ async function handleDocumentRequest(
 
   const assetResponse = await env.ASSETS.fetch(request);
   const headers = new Headers(assetResponse.headers);
+  headers.delete("X-Frame-Options");
   headers.set("Content-Security-Policy", CONTENT_SECURITY_POLICY);
   headers.set("Reporting-Endpoints", REPORTING_ENDPOINTS);
+  headers.set("Cache-Control", "no-cache");
   headers.set("X-Content-Type-Options", "nosniff");
   headers.set("Referrer-Policy", "strict-origin-when-cross-origin");
 
@@ -106,7 +108,7 @@ export async function handleWorkerRequest(
   const { pathname } = url;
   const method = request.method.toUpperCase();
 
-  if (pathname === "/") {
+  if (pathname === "/" || pathname === "/index.html") {
     if (method !== "GET" && method !== "HEAD") {
       return jsonResponse(
         { ok: false, error: "method_not_allowed" },
@@ -201,7 +203,22 @@ export async function handleWorkerRequest(
   }
 
   if (env?.ASSETS) {
-    return env.ASSETS.fetch(request);
+    const assetResponse = await env.ASSETS.fetch(request);
+    const headers = new Headers(assetResponse.headers);
+    headers.delete("X-Frame-Options");
+    headers.set("X-Content-Type-Options", "nosniff");
+    if (
+      pathname === "/styles.css" ||
+      pathname === "/app.js" ||
+      pathname.startsWith("/lib/")
+    ) {
+      headers.set("Cache-Control", "no-cache");
+    }
+    return new Response(assetResponse.body, {
+      status: assetResponse.status,
+      statusText: assetResponse.statusText,
+      headers,
+    });
   }
 
   return jsonResponse({ ok: false, error: "not_found", path: pathname }, 404);

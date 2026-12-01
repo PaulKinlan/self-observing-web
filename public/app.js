@@ -6,8 +6,9 @@ import {
   classifyPerformanceEntry,
   createRingBuffer,
 } from "/lib/fault-bundle.js";
+import { highlightElement } from "/lib/syntax-highlight.js";
 
-const ringBuffer = createRingBuffer(64);
+let ringBuffer = createRingBuffer(64);
 const wireLogs = [];
 const MAX_WIRE_LOGS = 40;
 
@@ -42,6 +43,9 @@ const featureSupport = detectFeatureSupport();
 const els = {
   healthBadge: document.getElementById("health-badge"),
   bufferUsage: document.getElementById("buffer-usage"),
+  bundleSizePill: document.getElementById("bundle-size-pill"),
+  bundleCaption: document.getElementById("bundle-caption"),
+  bufferCapacitySelect: document.getElementById("buffer-capacity-select"),
   metricLoaf: document.getElementById("metric-loaf"),
   metricLoafSub: document.getElementById("metric-loaf-sub"),
   metricCls: document.getElementById("metric-cls"),
@@ -101,40 +105,8 @@ function compileCurrentBundle() {
   });
 }
 
-function renderHighlightedJson(preElement, jsonText) {
-  const fragment = document.createDocumentFragment();
-  const tokenRegex =
-    /("(?:\\u[0-9a-fA-F]{4}|\\[^u]|[^\\"])*"(?=\s*:))|("(?:\\u[0-9a-fA-F]{4}|\\[^u]|[^\\"])*")|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
-
-  let lastIndex = 0;
-  let match;
-  while ((match = tokenRegex.exec(jsonText)) !== null) {
-    if (match.index > lastIndex) {
-      fragment.appendChild(
-        document.createTextNode(jsonText.slice(lastIndex, match.index))
-      );
-    }
-
-    const span = document.createElement("span");
-    if (match[1] !== undefined) {
-      span.className = "tok-key";
-    } else if (match[2] !== undefined) {
-      span.className = "tok-str";
-    } else if (match[3] !== undefined) {
-      span.className = "tok-bool";
-    } else if (match[4] !== undefined) {
-      span.className = "tok-num";
-    }
-    span.textContent = match[0];
-    fragment.appendChild(span);
-    lastIndex = tokenRegex.lastIndex;
-  }
-
-  if (lastIndex < jsonText.length) {
-    fragment.appendChild(document.createTextNode(jsonText.slice(lastIndex)));
-  }
-
-  preElement.replaceChildren(fragment);
+function formatBytes(byteCount) {
+  return `${(byteCount / 1024).toFixed(1)} KB`;
 }
 
 function renderFeatureSupport() {
@@ -197,11 +169,14 @@ function renderWireLog() {
     return;
   }
   if (wireLogs.length === 0) {
-    els.wireLogView.textContent =
-      "// Waiting for HTTP fault requests or browser observer callbacks...";
+    highlightElement(
+      els.wireLogView,
+      "// Waiting for HTTP fault requests or browser observer callbacks...",
+      "wire"
+    );
     return;
   }
-  els.wireLogView.textContent = wireLogs.join("\n");
+  highlightElement(els.wireLogView, wireLogs.join("\n"), "wire");
 }
 
 function renderPolicyConfig() {
@@ -223,6 +198,7 @@ function renderPolicyConfig() {
     "  report-to csp-endpoint;",
     "",
     'Reporting-Endpoints: csp-endpoint="/api/report-collector"',
+    "Cache-Control: no-cache",
     "",
     "# Browser Observers Registered in public/app.js",
     `- PerformanceObserver("long-animation-frame"): ${featureSupport.longAnimationFrame ? "active" : "unsupported -> fallback active"}`,
@@ -232,12 +208,14 @@ function renderPolicyConfig() {
     `- window.addEventListener("securitypolicyviolation"): active`,
     `- window.fetch instrumentation wrapper:        active`,
   ];
-  els.policyConfigView.textContent = lines.join("\n");
+  highlightElement(els.policyConfigView, lines.join("\n"), "wire");
 }
 
 function renderWorkbench() {
   const bundle = compileCurrentBundle();
   const { health, buffer } = bundle;
+  const serialized = JSON.stringify(bundle, null, 2);
+  const byteSize = new TextEncoder().encode(serialized).byteLength;
 
   if (els.healthBadge) {
     els.healthBadge.textContent = `Health: ${health.score} / 100 · ${health.status}`;
@@ -254,6 +232,14 @@ function renderWorkbench() {
   if (els.bufferUsage) {
     const droppedNote = buffer.dropped > 0 ? ` (${buffer.dropped} overwritten)` : "";
     els.bufferUsage.textContent = `Buffer: ${buffer.retained} / ${buffer.capacity} slots${droppedNote}`;
+  }
+
+  if (els.bundleSizePill) {
+    els.bundleSizePill.textContent = `Bundle: ${formatBytes(byteSize)}`;
+  }
+
+  if (els.bundleCaption) {
+    els.bundleCaption.textContent = `buildFaultBundle() · schemaVersion ${bundle.schemaVersion} · ${formatBytes(byteSize)} (${byteSize} B)`;
   }
 
   if (els.metricLoaf) {
@@ -278,7 +264,7 @@ function renderWorkbench() {
   }
 
   if (els.bundleJsonView) {
-    renderHighlightedJson(els.bundleJsonView, JSON.stringify(bundle, null, 2));
+    highlightElement(els.bundleJsonView, serialized, "json");
   }
 }
 
@@ -825,7 +811,41 @@ function resetWorkbench() {
   setStatus("Cleared ring buffer, wire log, and injected layout shift banners.");
 }
 
+function resizeRingBuffer(nextCapacity) {
+  const capacity = Number(nextCapacity);
+  if (!Number.isInteger(capacity) || capacity < 1) {
+    return;
+  }
+  const existing = ringBuffer.toArray();
+  const nextBuffer = createRingBuffer(capacity);
+  for (const entry of existing) {
+    nextBuffer.push({
+      category: entry.category,
+      severity: entry.severity,
+      atMs: entry.atMs,
+      timestamp: entry.timestamp,
+      summary: entry.summary,
+      detail: entry.detail,
+    });
+  }
+  ringBuffer = nextBuffer;
+  appendWireLog(
+    `[BUFFER-RESIZE] capacity set to ${capacity} slots (${ringBuffer.size} retained, ${ringBuffer.droppedCount} dropped)`
+  );
+  renderWorkbench();
+  setStatus(
+    `Ring buffer capacity set to ${capacity} slots (${ringBuffer.size} retained, ${ringBuffer.droppedCount} overwritten).`
+  );
+}
+
+function highlightStaticCodeBlocks() {
+  document.querySelectorAll(".blueprint-code code").forEach((codeEl) => {
+    highlightElement(codeEl);
+  });
+}
+
 function init() {
+  highlightStaticCodeBlocks();
   instrumentFetch();
   attachObservers();
   renderFeatureSupport();
@@ -841,6 +861,12 @@ function init() {
   els.btnDownloadBundle?.addEventListener("click", downloadFaultBundle);
   els.btnCopyJson?.addEventListener("click", copyBundleJson);
   els.btnResetAll?.addEventListener("click", resetWorkbench);
+  els.bufferCapacitySelect?.addEventListener("change", (event) => {
+    const target = event.target;
+    if (target && "value" in target) {
+      resizeRingBuffer(target.value);
+    }
+  });
 }
 
 init();
