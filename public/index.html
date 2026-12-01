@@ -291,6 +291,13 @@
         <span class="blueprint-eyebrow">Developer Code &amp; Future of Web Development</span>
         <h2>What You Actually Write With This Pattern</h2>
         <p class="blueprint-intro">Capturing transient main-thread animation stalls, layout shifts, CSP violations, and failed <code>fetch()</code> calls inside a bounded client ring buffer that exports a deterministic JSON fault bundle.</p>
+        <div class="blueprint-files" aria-label="Real implementation source files">
+          <span class="blueprint-files-label">Real source files:</span>
+          <a class="blueprint-file-link" href="https://github.com/PaulKinlan/self-observing-web/blob/main/public/index.html" target="_blank" rel="noopener noreferrer">public/index.html</a>
+          <a class="blueprint-file-link" href="https://github.com/PaulKinlan/self-observing-web/blob/main/public/lib/fault-bundle.js" target="_blank" rel="noopener noreferrer">public/lib/fault-bundle.js</a>
+          <a class="blueprint-file-link" href="https://github.com/PaulKinlan/self-observing-web/blob/main/public/app.js" target="_blank" rel="noopener noreferrer">public/app.js</a>
+          <a class="blueprint-file-link" href="https://github.com/PaulKinlan/self-observing-web/blob/main/src/worker.ts" target="_blank" rel="noopener noreferrer">src/worker.ts</a>
+        </div>
       </div>
       <div class="blueprint-compare">
         <div class="blueprint-col">
@@ -323,6 +330,50 @@ new ReportingObserver((reports) =&gt; handleReportingObserverBatch(reports), {
 const bundle = buildFaultBundle({ buffer: ringBuffer, url: location.href, featureSupport });</code></pre>
         </div>
       </div>
+      <details class="blueprint-details blueprint-setup" open>
+        <summary>Complete Page Setup: Real Definition, HTML Markup &amp; Wiring</summary>
+        <p class="blueprint-setup-note">CSP-clean page DOM targets in <code>public/index.html</code>, complete ring-buffer entry and <code>FaultBundle</code> definitions from <code>public/lib/fault-bundle.js</code>, observer and instrumented <code>fetch()</code> bootstrap in <code>public/app.js</code>, and <code>REPORTING_ENDPOINTS</code> plus <code>style-src 'self'</code> CSP in <code>src/worker.ts</code>.</p>
+        <pre class="code-view blueprint-code" tabindex="0"><code>&lt;!-- 1. Page HTML Setup (public/index.html; strict style-src 'self', zero inline styles) --&gt;
+&lt;link rel="stylesheet" href="/styles.css"&gt;
+&lt;span id="health-badge" class="status-pill status-ok"&gt;Health: 100 / 100 · healthy&lt;/span&gt;
+&lt;span id="buffer-usage" class="buffer-pill"&gt;Buffer: 0 / 64 slots&lt;/span&gt;
+&lt;div id="cls-banner-slot" class="cls-banner-slot"&gt;&lt;/div&gt;
+&lt;div id="cls-target-card" class="cls-target-card"&gt;...&lt;/div&gt;
+&lt;pre id="bundle-json-view" class="code-view" tabindex="0"&gt;&lt;/pre&gt;
+&lt;script type="module" src="/app.js"&gt;&lt;/script&gt;
+
+// 2. Concrete Fault Bundle &amp; Ring-Buffer Entry Schema (public/lib/fault-bundle.js)
+export const DEFAULT_RING_BUFFER_SIZE = 64;
+export const FAULT_CATEGORIES = Object.freeze(["loaf", "cls", "network-error", "csp-violation", "console-error"]);
+// ringBuffer.push(event) writes an O(1) slot entry:
+// { seq, category, severity: "low"|"medium"|"high", atMs, timestamp, summary, detail }
+// buildFaultBundle({ buffer, url, userAgent, viewport, featureSupport }) returns:
+// {
+//   schemaVersion: "1.0.0", generatedAt,
+//   environment: { url, userAgent, viewport, featureSupport },
+//   buffer:      { capacity: 64, retained, totalObserved, dropped },
+//   health:      { score, status: "healthy"|"degraded"|"critical", clsScore, maxLoafDurationMs, faultCount, severeFaultCount, counts },
+//   diagnostics: [{ category, severity, observation, suggestedCheck }],
+//   timeline:    [{ seq, category, severity, atMs, timestamp, summary, detail }]
+// }
+
+// 3. Page Bootstrap &amp; Edge Worker Wiring (public/app.js + src/worker.ts)
+const ringBuffer = createRingBuffer(64);
+new PerformanceObserver((list) =&gt; {
+  for (const entry of list.getEntries()) { const c = classifyPerformanceEntry(entry); if (c) recordTelemetry(c); }
+}).observe({ type: "long-animation-frame", buffered: true });
+new PerformanceObserver((list) =&gt; {
+  for (const entry of list.getEntries()) { const c = classifyPerformanceEntry(entry); if (c) recordTelemetry(c); }
+}).observe({ type: "layout-shift", buffered: true });
+new ReportingObserver((reports) =&gt; handleReportingObserverBatch(reports), {
+  types: ["csp-violation", "deprecation", "intervention"], buffered: true,
+}).observe();
+const nativeFetch = window.fetch.bind(window);
+window.fetch = async (input, init) =&gt; { /* records status &gt;= 400 or thrown errors via classifyFetchOutcome() */ };
+// src/worker.ts emits:
+//   Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; ... report-to csp-endpoint;
+//   Reporting-Endpoints: csp-endpoint="/api/report-collector"  (POST -&gt; 204, max 64 KiB body)</code></pre>
+      </details>
       <details class="blueprint-details" open>
         <summary>Core Plumbing Required Today (Browser + Edge / Protocol Contract)</summary>
         <pre class="code-view blueprint-code" tabindex="0"><code>// public/app.js: buffered PerformanceObserver + fetch() wrapper + edge Reporting-Endpoints
