@@ -50,6 +50,23 @@
       </p>
     </section>
 
+    <section class="why-callout" aria-label="Why this lab exists and what it is useful for">
+      <div class="why-callout-grid">
+        <div class="why-callout-item">
+          <span class="why-label">Why this exists</span>
+          <p>Transient runtime bugs—Long Animation Frames, unexpected layout shifts, failed <code>fetch()</code> calls, and CSP violations—disappear quickly without reproducible diagnostics.</p>
+        </div>
+        <div class="why-callout-item">
+          <span class="why-label">What it is good for</span>
+          <p>Capturing browser performance, layout, network, and security observer events into a rolling ring buffer and exporting structured JSON reproduction packets for debugging or automated triage.</p>
+        </div>
+        <div class="why-callout-item">
+          <span class="why-label">What to try first</span>
+          <p>Click the four safe simulated fault buttons (<strong>1. Trigger 120ms Main-Thread Long Frame</strong>, <strong>2. Inject Layout Shift (CLS Box)</strong>, <strong>3. Trigger Real HTTP 500 API Fault</strong>, and <strong>4. Trigger Blocked CSP Fetch Violation</strong>), then inspect the <strong>JSON Fault Bundle Inspector</strong> or click <strong>Download Fault Bundle JSON</strong>.</p>
+        </div>
+      </div>
+    </section>
+
     <section aria-labelledby="concepts-heading" class="section-block">
       <h2 id="concepts-heading" class="visually-hidden">Architecture overview</h2>
       <div class="concept-grid">
