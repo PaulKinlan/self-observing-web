@@ -3,21 +3,52 @@ import {
   classifyConsoleError,
   classifyCspReport,
   classifyFetchOutcome,
+  classifyOpaqueFault,
   classifyPerformanceEntry,
+  computeFallbackClsScore,
   createRingBuffer,
-} from "/lib/fault-bundle.js";
-import { highlightElement } from "/lib/syntax-highlight.js";
+  cspTargetMatches,
+  normalizeCspDedupTarget,
+} from "./lib/fault-bundle.js";
+import { highlightElement } from "./lib/syntax-highlight.js";
 
-let ringBuffer = createRingBuffer(64);
+/** @type {import("./lib/fault-bundle.d.ts").RingBuffer} */
+const ringBuffer = createRingBuffer(64);
+/** @type {string[]} */
 const wireLogs = [];
-const MAX_WIRE_LOGS = 40;
+const MAX_WIRE_LOGS = 50;
 
+/** @type {Map<string, number>} */
 const recentCspByKey = new Map();
+/** @type {Map<string, number>} */
 const recentCspBlockedUrls = new Map();
+/** @type {Array<{ seq: number; url: string; recordedAt: number }>} */
+const recentZeroStatusFetches = [];
+
+const nativeFetch = window.fetch.bind(window);
 
 let frameCounter = 0;
 let clsInjectionCount = 0;
+let noiseBatchCounter = 0;
+/** @type {ReturnType<typeof setTimeout> | null} */
 let pendingClsTimer = null;
+let handlingConsoleError = false;
+let lastPostedEmbedHeight = 0;
+let embedHeightRafPending = false;
+
+/** @type {{ loaded: boolean; status: number | null; headers: Record<string, string | null>; error: string | null }} */
+const livePolicyState = {
+  loaded: false,
+  status: null,
+  headers: {
+    "content-security-policy": null,
+    "reporting-endpoints": null,
+    "cache-control": null,
+    "x-content-type-options": null,
+    "referrer-policy": null,
+  },
+  error: null,
+};
 
 function detectFeatureSupport() {
   const supportedEntryTypes =
@@ -31,7 +62,7 @@ function detectFeatureSupport() {
     longTask: supportedEntryTypes.includes("longtask"),
     layoutShift: supportedEntryTypes.includes("layout-shift"),
     resourceTiming: supportedEntryTypes.includes("resource"),
-    reportingObserver: typeof ReportingObserver === "function",
+    reportingObserver: "ReportingObserver" in window,
     securityPolicyViolationEvent:
       "onsecuritypolicyviolation" in window ||
       "SecurityPolicyViolationEvent" in window,
@@ -45,7 +76,13 @@ const els = {
   bufferUsage: document.getElementById("buffer-usage"),
   bundleSizePill: document.getElementById("bundle-size-pill"),
   bundleCaption: document.getElementById("bundle-caption"),
-  bufferCapacitySelect: document.getElementById("buffer-capacity-select"),
+  bufferCapacitySelect: /** @type {HTMLSelectElement | null} */ (
+    document.getElementById("buffer-capacity-select")
+  ),
+  dedupPinToggle: /** @type {HTMLInputElement | null} */ (
+    document.getElementById("dedup-pin-toggle")
+  ),
+  policyModePill: document.getElementById("policy-mode-pill"),
   metricLoaf: document.getElementById("metric-loaf"),
   metricLoafSub: document.getElementById("metric-loaf-sub"),
   metricCls: document.getElementById("metric-cls"),
@@ -54,6 +91,8 @@ const els = {
   metricNetworkSub: document.getElementById("metric-network-sub"),
   metricCsp: document.getElementById("metric-csp"),
   metricCspSub: document.getElementById("metric-csp-sub"),
+  metricConsole: document.getElementById("metric-console"),
+  metricConsoleSub: document.getElementById("metric-console-sub"),
   featureSupportBar: document.getElementById("feature-support-bar"),
   actionStatus: document.getElementById("action-status"),
   clsBannerSlot: document.getElementById("cls-banner-slot"),
@@ -66,12 +105,66 @@ const els = {
   btnTriggerCls: document.getElementById("btn-trigger-cls"),
   btnTrigger500: document.getElementById("btn-trigger-500"),
   btnTriggerCsp: document.getElementById("btn-trigger-csp"),
+  btnTriggerOpaque: document.getElementById("btn-trigger-opaque"),
+  btnTriggerConsoleError: document.getElementById("btn-trigger-console-error"),
+  btnTriggerRejection: document.getElementById("btn-trigger-rejection"),
   btnTriggerSlow: document.getElementById("btn-trigger-slow"),
+  btnTriggerNoiseFlood: document.getElementById("btn-trigger-noise-flood"),
+  btnCheckCollector: document.getElementById("btn-check-collector"),
   btnDownloadBundle: document.getElementById("btn-download-bundle"),
   btnResetAll: document.getElementById("btn-reset-all"),
   btnCopyJson: document.getElementById("btn-copy-json"),
 };
 
+function setupEmbedBridge() {
+  const params = new URLSearchParams(window.location.search);
+  const isEmbedParam = params.get("embed") === "1";
+  if (isEmbedParam) {
+    document.documentElement.dataset.embed = "1";
+  }
+
+  if (!window.parent || window.parent === window) {
+    return;
+  }
+
+  const postHeightNow = () => {
+    embedHeightRafPending = false;
+    const height = Math.ceil(document.documentElement.scrollHeight);
+    if (height > 0 && height !== lastPostedEmbedHeight) {
+      lastPostedEmbedHeight = height;
+      window.parent.postMessage({ type: "aifocus:lab-height", height }, "*");
+    }
+  };
+
+  const scheduleHeightPost = () => {
+    if (embedHeightRafPending) {
+      return;
+    }
+    embedHeightRafPending = true;
+    requestAnimationFrame(postHeightNow);
+  };
+
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(() => {
+      scheduleHeightPost();
+    });
+    observer.observe(document.documentElement);
+    if (document.body) {
+      observer.observe(document.body);
+    }
+  }
+
+  document.querySelectorAll("details").forEach((detailsEl) => {
+    detailsEl.addEventListener("toggle", scheduleHeightPost);
+  });
+
+  window.addEventListener("load", scheduleHeightPost);
+  scheduleHeightPost();
+}
+
+/**
+ * @param {string} line
+ */
 function appendWireLog(line) {
   const stamp = new Date().toISOString().slice(11, 23);
   wireLogs.push(`[${stamp}] ${line}`);
@@ -81,6 +174,9 @@ function appendWireLog(line) {
   renderWireLog();
 }
 
+/**
+ * @param {string} message
+ */
 function setStatus(message) {
   if (els.actionStatus) {
     els.actionStatus.textContent = message;
@@ -105,6 +201,10 @@ function compileCurrentBundle() {
   });
 }
 
+/**
+ * @param {number} byteCount
+ * @returns {string}
+ */
 function formatBytes(byteCount) {
   return `${(byteCount / 1024).toFixed(1)} KB`;
 }
@@ -183,32 +283,92 @@ function renderPolicyConfig() {
   if (!els.policyConfigView) {
     return;
   }
-  const lines = [
-    "# HTTP Response Headers emitted on GET / by src/worker.ts",
-    "Content-Security-Policy:",
-    "  default-src 'self';",
-    "  script-src 'self';",
-    "  style-src 'self';",
-    "  font-src 'self';",
-    "  connect-src 'self';",
-    "  img-src 'self' data:;",
-    "  object-src 'none';",
-    "  base-uri 'self';",
-    "  frame-ancestors 'self' https://aifoc.us https://*.aifoc.us http://localhost:* http://127.0.0.1:*;",
-    "  report-to csp-endpoint;",
-    "",
-    'Reporting-Endpoints: csp-endpoint="/api/report-collector"',
-    "Cache-Control: no-cache",
-    "",
-    "# Browser Observers Registered in public/app.js",
-    `- PerformanceObserver("long-animation-frame"): ${featureSupport.longAnimationFrame ? "active" : "unsupported -> fallback active"}`,
-    `- PerformanceObserver("layout-shift"):         ${featureSupport.layoutShift ? "active" : "unsupported -> fallback active"}`,
-    `- PerformanceObserver("resource"):             ${featureSupport.resourceTiming ? "active" : "unsupported"}`,
-    `- ReportingObserver(["csp-violation", ...]):   ${featureSupport.reportingObserver ? "active" : "unsupported"}`,
-    `- window.addEventListener("securitypolicyviolation"): active`,
-    `- window.fetch instrumentation wrapper:        active`,
-  ];
+
+  /** @type {string[]} */
+  const lines = [];
+
+  if (!livePolicyState.loaded) {
+    lines.push("# Fetching live HTTP response headers from HEAD / ...");
+  } else if (livePolicyState.error) {
+    lines.push(`# Live HEAD / header probe failed: ${livePolicyState.error}`);
+  } else {
+    lines.push(
+      `# Live HTTP Response Headers observed on HEAD / (HTTP ${livePolicyState.status ?? 200})`
+    );
+    const csp = livePolicyState.headers["content-security-policy"];
+    if (csp) {
+      lines.push("Content-Security-Policy:");
+      const directives = csp
+        .split(";")
+        .map((part) => part.trim())
+        .filter(Boolean);
+      for (const directive of directives) {
+        lines.push(`  ${directive};`);
+      }
+    } else {
+      lines.push("Content-Security-Policy: (header absent)");
+    }
+
+    lines.push("");
+    lines.push(
+      `Reporting-Endpoints: ${livePolicyState.headers["reporting-endpoints"] || "(header absent)"}`
+    );
+    lines.push(
+      `Cache-Control: ${livePolicyState.headers["cache-control"] || "(header absent)"}`
+    );
+    lines.push(
+      `X-Content-Type-Options: ${livePolicyState.headers["x-content-type-options"] || "(header absent)"}`
+    );
+    lines.push(
+      `Referrer-Policy: ${livePolicyState.headers["referrer-policy"] || "(header absent)"}`
+    );
+  }
+
+  lines.push("");
+  lines.push("# Browser Observers Registered in public/app.js");
+  lines.push(
+    `- PerformanceObserver("long-animation-frame"): ${featureSupport.longAnimationFrame ? "active" : "unsupported -> fallback active"}`
+  );
+  lines.push(
+    `- PerformanceObserver("layout-shift"):         ${featureSupport.layoutShift ? "active" : "unsupported -> fallback active"}`
+  );
+  lines.push(
+    `- PerformanceObserver("resource"):             ${featureSupport.resourceTiming ? "active" : "unsupported"}`
+  );
+  lines.push(
+    `- ReportingObserver(["csp-violation", ...]):   ${featureSupport.reportingObserver ? "active" : "unsupported"}`
+  );
+  lines.push(`- window.addEventListener("securitypolicyviolation"): active`);
+  lines.push(`- window.addEventListener("error" / "unhandledrejection"): active`);
+  lines.push(`- console.error wrapper (re-entrancy guarded): active`);
+  lines.push(`- window.fetch instrumentation wrapper:        active`);
+
   highlightElement(els.policyConfigView, lines.join("\n"), "wire");
+}
+
+async function fetchLivePolicyHeaders() {
+  try {
+    const response = await nativeFetch("/", { method: "HEAD", cache: "no-store" });
+    livePolicyState.loaded = true;
+    livePolicyState.status = response.status;
+    livePolicyState.error = null;
+    livePolicyState.headers["content-security-policy"] =
+      response.headers.get("content-security-policy");
+    livePolicyState.headers["reporting-endpoints"] =
+      response.headers.get("reporting-endpoints");
+    livePolicyState.headers["cache-control"] = response.headers.get("cache-control");
+    livePolicyState.headers["x-content-type-options"] =
+      response.headers.get("x-content-type-options");
+    livePolicyState.headers["referrer-policy"] =
+      response.headers.get("referrer-policy");
+    appendWireLog(
+      `[POLICY-SYNC] HEAD / -> ${response.status} (live CSP & Reporting-Endpoints loaded)`
+    );
+  } catch (err) {
+    livePolicyState.loaded = true;
+    livePolicyState.error = err instanceof Error ? err.message : String(err);
+  }
+  renderPolicyConfig();
 }
 
 function renderWorkbench() {
@@ -218,7 +378,11 @@ function renderWorkbench() {
   const byteSize = new TextEncoder().encode(serialized).byteLength;
 
   if (els.healthBadge) {
-    els.healthBadge.textContent = `Health: ${health.score} / 100 · ${health.status}`;
+    const evictedTag =
+      health.droppedHighSeverityCount > 0
+        ? ` · ${health.droppedHighSeverityCount} severe evicted`
+        : "";
+    els.healthBadge.textContent = `Health: ${health.score} / 100 · ${health.status}${evictedTag}`;
     els.healthBadge.className = "status-pill";
     if (health.status === "healthy") {
       els.healthBadge.classList.add("status-ok");
@@ -230,8 +394,23 @@ function renderWorkbench() {
   }
 
   if (els.bufferUsage) {
-    const droppedNote = buffer.dropped > 0 ? ` (${buffer.dropped} overwritten)` : "";
-    els.bufferUsage.textContent = `Buffer: ${buffer.retained} / ${buffer.capacity} slots${droppedNote}`;
+    const notes = [];
+    if (buffer.dropped > 0) {
+      notes.push(`${buffer.dropped} overwritten`);
+    }
+    if (buffer.deduplicated > 0) {
+      notes.push(`${buffer.deduplicated} deduped`);
+    }
+    const suffix = notes.length > 0 ? ` (${notes.join(", ")})` : "";
+    els.bufferUsage.textContent = `Buffer: ${buffer.retained} / ${buffer.capacity} slots${suffix}`;
+  }
+
+  if (els.policyModePill) {
+    const pinnedActive = buffer.policy.deduplicate && buffer.policy.pinHighSeverity;
+    els.policyModePill.textContent = pinnedActive
+      ? "Mode: Severity-pinning dedup"
+      : "Mode: FIFO overwrite";
+    els.policyModePill.classList.toggle("is-pinned", pinnedActive);
   }
 
   if (els.bundleSizePill) {
@@ -253,7 +432,7 @@ function renderWorkbench() {
     els.metricCls.textContent = health.clsScore.toFixed(3);
   }
   if (els.metricClsSub) {
-    els.metricClsSub.textContent = `${health.counts.cls} un-buffered shift(s)`;
+    els.metricClsSub.textContent = `${health.counts.cls} unexpected shift(s) (!hadRecentInput)`;
   }
 
   if (els.metricNetwork) {
@@ -262,57 +441,67 @@ function renderWorkbench() {
   if (els.metricCsp) {
     els.metricCsp.textContent = String(health.counts["csp-violation"]);
   }
+  if (els.metricConsole) {
+    els.metricConsole.textContent = String(health.counts["console-error"]);
+  }
 
   if (els.bundleJsonView) {
     highlightElement(els.bundleJsonView, serialized, "json");
   }
 }
 
+/**
+ * @param {import("./lib/fault-bundle.d.ts").TelemetryEventInput | null} event
+ * @returns {import("./lib/fault-bundle.d.ts").TelemetryEventRecord | null}
+ */
 function recordTelemetry(event) {
   if (!event) {
     return null;
   }
   const stored = ringBuffer.push(event);
-  appendWireLog(`[BUFFER #${stored.seq}] ${stored.category} (${stored.severity}): ${stored.summary}`);
+  const occNote =
+    stored.occurrences && stored.occurrences > 1
+      ? ` [x${stored.occurrences}]`
+      : "";
+  appendWireLog(
+    `[BUFFER #${stored.seq}] ${stored.category} (${stored.severity})${occNote}: ${stored.summary}`
+  );
   renderWorkbench();
   return stored;
 }
 
+/**
+ * @param {number} now
+ */
 function pruneStaleCspMaps(now) {
   for (const [k, ts] of recentCspByKey.entries()) {
-    if (now - ts > 1500) {
+    if (now - ts > 2500) {
       recentCspByKey.delete(k);
     }
   }
   for (const [u, ts] of recentCspBlockedUrls.entries()) {
-    if (now - ts > 1500) {
+    if (now - ts > 2500) {
       recentCspBlockedUrls.delete(u);
+    }
+  }
+  for (let i = recentZeroStatusFetches.length - 1; i >= 0; i -= 1) {
+    if (now - recentZeroStatusFetches[i].recordedAt > 2500) {
+      recentZeroStatusFetches.splice(i, 1);
     }
   }
 }
 
-function normalizeCspDedupTarget(uri) {
-  if (!uri) {
-    return "inline";
-  }
-  try {
-    const parsed = new URL(uri, window.location.href);
-    return parsed.origin;
-  } catch {
-    return String(uri);
-  }
-}
-
+/**
+ * @param {string} targetUrl
+ * @returns {boolean}
+ */
 function wasUrlBlockedByCsp(targetUrl) {
   const now = performance.now();
   pruneStaleCspMaps(now);
-  const normalizedTarget = normalizeCspDedupTarget(targetUrl);
   for (const [blockedUri, ts] of recentCspBlockedUrls.entries()) {
     if (
-      now - ts <= 500 &&
-      (blockedUri === targetUrl ||
-        targetUrl.startsWith(blockedUri) ||
-        normalizeCspDedupTarget(blockedUri) === normalizedTarget)
+      now - ts <= 1500 &&
+      cspTargetMatches(blockedUri, targetUrl, window.location.origin)
     ) {
       return true;
     }
@@ -320,17 +509,52 @@ function wasUrlBlockedByCsp(targetUrl) {
   return false;
 }
 
+/**
+ * Removes a prematurely recorded status=0 network-error if a matching CSP violation
+ * arrives late (e.g. delayed behind a 120ms LoAF stall), preventing double-counting.
+ *
+ * @param {string} blockedURI
+ */
+function reconcileLateCspWithFetchError(blockedURI) {
+  if (!blockedURI) {
+    return;
+  }
+  const now = performance.now();
+  pruneStaleCspMaps(now);
+  for (let i = recentZeroStatusFetches.length - 1; i >= 0; i -= 1) {
+    const candidate = recentZeroStatusFetches[i];
+    if (cspTargetMatches(blockedURI, candidate.url, window.location.origin)) {
+      const removed = ringBuffer.removeLatest(
+        (entry) =>
+          entry.seq === candidate.seq &&
+          entry.category === "network-error" &&
+          Number(entry.detail?.status ?? -1) === 0
+      );
+      recentZeroStatusFetches.splice(i, 1);
+      if (removed) {
+        appendWireLog(
+          `[CSP-RECONCILE] removed superseded fetch network-error #${removed.seq} for ${candidate.url}`
+        );
+      }
+    }
+  }
+}
+
+/**
+ * @param {SecurityPolicyViolationEvent} event
+ */
 function handleCspViolationEvent(event) {
   const now = performance.now();
   pruneStaleCspMaps(now);
 
   const directive = String(event.effectiveDirective || event.violatedDirective || "unknown");
   const blockedURI = String(event.blockedURI || "");
-  const dedupKey = `${directive}|${normalizeCspDedupTarget(blockedURI)}`;
+  const dedupKey = `${directive}|${normalizeCspDedupTarget(blockedURI, window.location.href)}`;
 
   recentCspByKey.set(dedupKey, now);
   if (blockedURI) {
     recentCspBlockedUrls.set(blockedURI, now);
+    reconcileLateCspWithFetchError(blockedURI);
   }
 
   const classified = classifyCspReport({
@@ -352,6 +576,9 @@ function handleCspViolationEvent(event) {
   );
 }
 
+/**
+ * @param {Array<{ type?: string; url?: string; body?: Record<string, unknown> | null }>} reports
+ */
 function handleReportingObserverBatch(reports) {
   const now = performance.now();
   pruneStaleCspMaps(now);
@@ -364,16 +591,22 @@ function handleReportingObserverBatch(reports) {
       const body = report.body || {};
       const directive = String(body.effectiveDirective || "unknown");
       const blockedURI = String(body.blockedURL || "");
-      const dedupTarget = normalizeCspDedupTarget(blockedURI);
+      const dedupTarget = normalizeCspDedupTarget(blockedURI, window.location.href);
       const dedupKey = `${directive}|${dedupTarget}`;
       const existingAt = recentCspByKey.get(dedupKey);
 
-      if (existingAt !== undefined && now - existingAt <= 1000) {
+      if (blockedURI) {
+        recentCspBlockedUrls.set(blockedURI, now);
+        reconcileLateCspWithFetchError(blockedURI);
+      }
+
+      if (existingAt !== undefined && now - existingAt <= 1500) {
         ringBuffer.updateLatest(
           (entry) =>
             entry.category === "csp-violation" &&
             entry.detail?.effectiveDirective === directive &&
-            normalizeCspDedupTarget(String(entry.detail?.blockedURI || "")) === dedupTarget,
+            normalizeCspDedupTarget(String(entry.detail?.blockedURI || ""), window.location.href) ===
+              dedupTarget,
           (entry) => ({
             detail: {
               ...entry.detail,
@@ -384,14 +617,11 @@ function handleReportingObserverBatch(reports) {
           })
         );
         appendWireLog(
-          `[REPORTING-OBSERVER] confirmed csp-violation report queued to /api/report-collector`
+          `[REPORTING-OBSERVER] observed csp-violation batch (configured endpoint: /api/report-collector)`
         );
         renderWorkbench();
       } else {
         recentCspByKey.set(dedupKey, now);
-        if (blockedURI) {
-          recentCspBlockedUrls.set(blockedURI, now);
-        }
         recordTelemetry(
           classifyCspReport({
             type: report.type,
@@ -412,7 +642,9 @@ function attachObservers() {
     try {
       const loafObserver = new PerformanceObserver((list) => {
         for (const entry of list.getEntries()) {
-          const classified = classifyPerformanceEntry(entry);
+          const classified = classifyPerformanceEntry(
+            /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (entry))
+          );
           if (classified) {
             recordTelemetry(classified);
           }
@@ -420,13 +652,16 @@ function attachObservers() {
       });
       loafObserver.observe({ type: "long-animation-frame", buffered: true });
     } catch (err) {
-      appendWireLog(`[OBSERVER-WARN] long-animation-frame attach failed: ${err?.message || err}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      appendWireLog(`[OBSERVER-WARN] long-animation-frame attach failed: ${msg}`);
     }
   } else if (featureSupport.longTask) {
     try {
       const longTaskObserver = new PerformanceObserver((list) => {
         for (const entry of list.getEntries()) {
-          const classified = classifyPerformanceEntry(entry);
+          const classified = classifyPerformanceEntry(
+            /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (entry))
+          );
           if (classified) {
             recordTelemetry(classified);
           }
@@ -434,7 +669,8 @@ function attachObservers() {
       });
       longTaskObserver.observe({ type: "longtask", buffered: true });
     } catch (err) {
-      appendWireLog(`[OBSERVER-WARN] longtask attach failed: ${err?.message || err}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      appendWireLog(`[OBSERVER-WARN] longtask attach failed: ${msg}`);
     }
   }
 
@@ -442,7 +678,9 @@ function attachObservers() {
     try {
       const clsObserver = new PerformanceObserver((list) => {
         for (const entry of list.getEntries()) {
-          const classified = classifyPerformanceEntry(entry);
+          const classified = classifyPerformanceEntry(
+            /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (entry))
+          );
           if (classified) {
             recordTelemetry(classified);
           }
@@ -450,7 +688,8 @@ function attachObservers() {
       });
       clsObserver.observe({ type: "layout-shift", buffered: true });
     } catch (err) {
-      appendWireLog(`[OBSERVER-WARN] layout-shift attach failed: ${err?.message || err}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      appendWireLog(`[OBSERVER-WARN] layout-shift attach failed: ${msg}`);
     }
   }
 
@@ -458,7 +697,9 @@ function attachObservers() {
     try {
       const resourceObserver = new PerformanceObserver((list) => {
         for (const entry of list.getEntries()) {
-          const classified = classifyPerformanceEntry(entry);
+          const classified = classifyPerformanceEntry(
+            /** @type {Record<string, unknown>} */ (/** @type {unknown} */ (entry))
+          );
           if (classified) {
             recordTelemetry(classified);
           }
@@ -466,19 +707,23 @@ function attachObservers() {
       });
       resourceObserver.observe({ type: "resource", buffered: true });
     } catch (err) {
-      appendWireLog(`[OBSERVER-WARN] resource attach failed: ${err?.message || err}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      appendWireLog(`[OBSERVER-WARN] resource attach failed: ${msg}`);
     }
   }
 
-  if (featureSupport.reportingObserver) {
+  const ReportingObserverCtor = /** @type {any} */ (window).ReportingObserver;
+  if (typeof ReportingObserverCtor === "function") {
     try {
-      const reportingObserver = new ReportingObserver(
-        (reports) => handleReportingObserverBatch(reports),
+      const reportingObserver = new ReportingObserverCtor(
+        (/** @type {Array<{ type?: string; url?: string; body?: Record<string, unknown> | null }>} */ reports) =>
+          handleReportingObserverBatch(reports),
         { types: ["csp-violation", "deprecation", "intervention"], buffered: true }
       );
       reportingObserver.observe();
     } catch (err) {
-      appendWireLog(`[OBSERVER-WARN] ReportingObserver attach failed: ${err?.message || err}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      appendWireLog(`[OBSERVER-WARN] ReportingObserver attach failed: ${msg}`);
     }
   }
 
@@ -487,28 +732,42 @@ function attachObservers() {
   const originalConsoleError = console.error.bind(console);
   console.error = (...args) => {
     originalConsoleError(...args);
-    const text = args
-      .map((arg) => {
-        if (arg instanceof Error) {
-          return arg.message;
-        }
-        if (typeof arg === "object" && arg !== null) {
-          try {
-            return JSON.stringify(arg);
-          } catch {
-            return String(arg);
+    if (handlingConsoleError) {
+      return;
+    }
+    handlingConsoleError = true;
+    try {
+      /** @type {string | null} */
+      let stack = null;
+      const text = args
+        .map((arg) => {
+          if (arg instanceof Error) {
+            if (!stack && arg.stack) {
+              stack = arg.stack;
+            }
+            return arg.message;
           }
-        }
-        return String(arg);
-      })
-      .join(" ");
-    recordTelemetry(
-      classifyConsoleError({
-        message: text,
-        source: "console.error",
-        atMs: performance.now(),
-      })
-    );
+          if (typeof arg === "object" && arg !== null) {
+            try {
+              return JSON.stringify(arg);
+            } catch {
+              return String(arg);
+            }
+          }
+          return String(arg);
+        })
+        .join(" ");
+      recordTelemetry(
+        classifyConsoleError({
+          message: text,
+          source: "console.error",
+          stack,
+          atMs: performance.now(),
+        })
+      );
+    } finally {
+      handlingConsoleError = false;
+    }
   };
 
   window.addEventListener("error", (event) => {
@@ -516,7 +775,7 @@ function attachObservers() {
       classifyConsoleError({
         message: event.message || "Uncaught error",
         source: event.filename ? `${event.filename}:${event.lineno}:${event.colno}` : "window.error",
-        stack: event.error?.stack || null,
+        stack: event.error instanceof Error ? event.error.stack || null : null,
         atMs: event.timeStamp,
       })
     );
@@ -536,7 +795,6 @@ function attachObservers() {
 }
 
 function instrumentFetch() {
-  const nativeFetch = window.fetch.bind(window);
   window.fetch = async function instrumentedFetch(input, init) {
     const startedAt = performance.now();
     const requestUrl =
@@ -559,6 +817,7 @@ function instrumentFetch() {
 
       if (response.status >= 400) {
         let bodySnippet = "";
+        /** @type {string | null} */
         let requestId = null;
         try {
           bodySnippet = await response.clone().text();
@@ -587,7 +846,9 @@ function instrumentFetch() {
       return response;
     } catch (err) {
       const durationMs = performance.now() - startedAt;
-      setTimeout(() => {
+      const errMsg = err instanceof Error ? err.message : String(err);
+
+      const finalizeRejection = () => {
         if (wasUrlBlockedByCsp(requestUrl)) {
           appendWireLog(
             `[HTTP-CSP-DROP] ${String(method).toUpperCase()} ${requestUrl} rejected by CSP (${durationMs.toFixed(1)}ms)`
@@ -595,9 +856,9 @@ function instrumentFetch() {
           return;
         }
         appendWireLog(
-          `[HTTP-ERROR] ${String(method).toUpperCase()} ${requestUrl} threw ${err?.message || err}`
+          `[HTTP-ERROR] ${String(method).toUpperCase()} ${requestUrl} threw ${errMsg}`
         );
-        recordTelemetry(
+        const stored = recordTelemetry(
           classifyFetchOutcome({
             url: requestUrl,
             method,
@@ -607,7 +868,26 @@ function instrumentFetch() {
             atMs: startedAt,
           })
         );
-      }, 45);
+        if (stored) {
+          recentZeroStatusFetches.push({
+            seq: stored.seq,
+            url: requestUrl,
+            recordedAt: performance.now(),
+          });
+        }
+      };
+
+      if (wasUrlBlockedByCsp(requestUrl)) {
+        finalizeRejection();
+      } else {
+        // Yield across an animation frame + 120ms so a queued securitypolicyviolation
+        // task behind a LoAF stall runs first; late events still reconcile via
+        // reconcileLateCspWithFetchError().
+        requestAnimationFrame(() => {
+          setTimeout(finalizeRejection, 120);
+        });
+      }
+
       throw err;
     }
   };
@@ -666,7 +946,7 @@ function triggerLayoutShift() {
   }
 
   setStatus(
-    "Waiting 560ms to clear Chrome's 500ms hadRecentInput window before inserting an unreserved CLS box..."
+    "Waiting 560ms to clear Blink's 500ms hadRecentInput window before inserting an unreserved CLS box..."
   );
 
   pendingClsTimer = setTimeout(() => {
@@ -676,7 +956,7 @@ function triggerLayoutShift() {
     }
 
     clsInjectionCount += 1;
-    const beforeTop = els.clsTargetCard.getBoundingClientRect().top;
+    const beforeRect = els.clsTargetCard.getBoundingClientRect();
 
     const banner = document.createElement("div");
     banner.className = "cls-injected-banner";
@@ -684,23 +964,32 @@ function triggerLayoutShift() {
     banner.textContent = `Injected Banner #${clsInjectionCount}: unreserved DOM insertion pushing Observed Viewport Card downward.`;
     els.clsBannerSlot.appendChild(banner);
 
-    const afterTop = els.clsTargetCard.getBoundingClientRect().top;
-    const deltaPx = Math.round((afterTop - beforeTop) * 10) / 10;
+    const afterRect = els.clsTargetCard.getBoundingClientRect();
+    const deltaPx = Math.round((afterRect.top - beforeRect.top) * 10) / 10;
 
     appendWireLog(
       `[TRIGGER-CLS] inserted #${banner.id} after 560ms input clear; target shifted +${deltaPx}px`
     );
 
     if (!featureSupport.layoutShift) {
-      const viewportHeight = Math.max(1, window.innerHeight);
-      const impactRatio = Math.min(1, Math.round((Math.abs(deltaPx) / viewportHeight) * 10000) / 10000);
+      const clsFallback = computeFallbackClsScore(beforeRect, afterRect, {
+        width: window.innerWidth,
+        height: window.innerHeight,
+      });
       recordTelemetry({
         category: "cls",
-        severity: impactRatio >= 0.1 ? "high" : "medium",
+        severity:
+          clsFallback.value >= 0.1
+            ? "high"
+            : clsFallback.value >= 0.025
+              ? "medium"
+              : "low",
         atMs: performance.now(),
-        summary: `Layout shift ${impactRatio} (DOM rect fallback: +${deltaPx}px)`,
+        summary: `Layout shift ${clsFallback.value} (DOM rect fallback: +${deltaPx}px)`,
         detail: {
-          value: impactRatio,
+          value: clsFallback.value,
+          impactFraction: clsFallback.impactFraction,
+          distanceFraction: clsFallback.distanceFraction,
           hadRecentInput: false,
           entryType: "dom-rect-fallback",
           sources: [
@@ -727,7 +1016,8 @@ async function triggerHttp500Fault() {
     const reqId = data?.requestId ? ` (requestId: ${data.requestId})` : "";
     setStatus(`Received HTTP ${response.status} from /api/fault/500${reqId}.`);
   } catch (err) {
-    setStatus(`Fetch to /api/fault/500 threw: ${err?.message || err}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    setStatus(`Fetch to /api/fault/500 threw: ${msg}`);
   }
 }
 
@@ -744,6 +1034,168 @@ async function triggerCspViolation() {
   }
 }
 
+async function triggerCrossOriginOpaqueFault() {
+  setStatus(
+    "Running cross-origin opaque probe: comparing same-origin /api/fault/opaque-resource vs sandboxed opaque iframe (origin='null')..."
+  );
+
+  // 1. Same-origin baseline via nativeFetch so we do not double-push a same-origin fault.
+  /** @type {number | null} */
+  let sameOriginStatus = null;
+  let sameOriginResponseType = "basic";
+  /** @type {string | null} */
+  let sameOriginRequestId = null;
+
+  try {
+    const baselineRes = await nativeFetch("/api/fault/opaque-resource", {
+      cache: "no-store",
+    });
+    sameOriginStatus = baselineRes.status;
+    sameOriginResponseType = baselineRes.type;
+    const baselineJson = await baselineRes.json().catch(() => null);
+    if (baselineJson && typeof baselineJson.requestId === "string") {
+      sameOriginRequestId = baselineJson.requestId;
+    }
+    appendWireLog(
+      `[OPAQUE-PROBE] same-origin /api/fault/opaque-resource -> HTTP ${sameOriginStatus} (type=${sameOriginResponseType}, requestId=${sameOriginRequestId ?? "none"})`
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendWireLog(`[OPAQUE-PROBE] same-origin baseline failed: ${msg}`);
+  }
+
+  // 2. Mount an opaque-origin sandboxed iframe (sandbox="allow-scripts", no allow-same-origin).
+  const probeIframe = document.createElement("iframe");
+  probeIframe.className = "visually-hidden";
+  probeIframe.sandbox.add("allow-scripts");
+  probeIframe.title = "Cross-origin opaque telemetry probe";
+  probeIframe.src = "/api/fault/opaque-frame";
+
+  /** @type {string | null} */
+  let parentInspectionError = null;
+
+  const probeResult = await new Promise((resolve) => {
+    let settled = false;
+    const cleanup = () => {
+      window.removeEventListener("message", onMessage);
+      probeIframe.remove();
+    };
+    const finish = (/** @type {Record<string, unknown>} */ payload) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      resolve(payload);
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        frameOrigin: "null",
+        targetUrl: `${window.location.origin}/api/fault/opaque-resource`,
+        durationMs: 0,
+        responseType: "opaque",
+        responseStatus: 0,
+        visibleHeaderCount: 0,
+        bodyLength: 0,
+        redactedTimingFields: [
+          "domainLookupStart",
+          "connectStart",
+          "requestStart",
+          "responseStart",
+          "transferSize",
+          "encodedBodySize",
+          "decodedBodySize",
+          "responseStatus",
+        ],
+        parentAccessError: parentInspectionError || "Timed out waiting for opaque probe message",
+      });
+    }, 3500);
+
+    /** @param {MessageEvent} event */
+    const onMessage = (event) => {
+      if (event.source !== probeIframe.contentWindow) {
+        return;
+      }
+      if (
+        !event.data ||
+        typeof event.data !== "object" ||
+        event.data.type !== "self-observing-web:opaque-probe-result"
+      ) {
+        return;
+      }
+      try {
+        void probeIframe.contentWindow?.document.title;
+      } catch (err) {
+        parentInspectionError =
+          err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      }
+      finish(event.data);
+    };
+
+    window.addEventListener("message", onMessage);
+    document.body.appendChild(probeIframe);
+  });
+
+  const data = /** @type {Record<string, unknown>} */ (probeResult);
+  const redactedFields = Array.isArray(data.redactedTimingFields)
+    ? data.redactedTimingFields.map(String)
+    : [];
+  const crossOriginStatus =
+    typeof data.responseStatus === "number" ? data.responseStatus : 0;
+  const crossOriginResponseType = String(data.responseType || "opaque");
+  const accessErr =
+    parentInspectionError ||
+    (typeof data.parentAccessError === "string" ? data.parentAccessError : null);
+
+  appendWireLog(
+    `[OPAQUE-PROBE] cross-origin iframe (origin=${String(data.frameOrigin || "null")}) -> status=${crossOriginStatus}, type=${crossOriginResponseType}, redactedTiming=[${redactedFields.join(", ")}]`
+  );
+  if (accessErr) {
+    appendWireLog(`[OPAQUE-PROBE] parent cross-origin DOM check -> ${accessErr}`);
+  }
+
+  recordTelemetry(
+    classifyOpaqueFault({
+      targetUrl: String(data.targetUrl || `${window.location.origin}/api/fault/opaque-resource`),
+      frameOrigin: String(data.frameOrigin || "null"),
+      durationMs: Number(data.durationMs ?? 0),
+      crossOriginResponseType,
+      crossOriginStatus,
+      visibleHeaderCount: Number(data.visibleHeaderCount ?? 0),
+      bodyLength: Number(data.bodyLength ?? 0),
+      redactedTimingFields: redactedFields,
+      parentAccessError: accessErr,
+      sameOriginStatus,
+      sameOriginResponseType,
+      sameOriginRequestId,
+      atMs: performance.now(),
+    })
+  );
+
+  setStatus(
+    `Cross-origin opaque probe complete: same-origin saw HTTP ${sameOriginStatus ?? 502} (requestId visible), while opaque iframe received status=${crossOriginStatus}, type=${crossOriginResponseType}, and ${redactedFields.length} zeroed ResourceTiming field(s).`
+  );
+}
+
+function triggerConsoleErrorFault() {
+  const err = new Error(
+    "Simulated console.error fault: runtime observer captured message and stack"
+  );
+  console.error(err);
+  setStatus("Dispatched real console.error(Error) into the re-entrancy-guarded telemetry pipeline.");
+}
+
+function triggerUnhandledRejectionFault() {
+  setStatus("Dispatching unawaited Promise.reject(...) to trigger native unhandledrejection event...");
+  setTimeout(() => {
+    void Promise.reject(
+      new Error("Simulated unhandledrejection: async boundary failure without .catch()")
+    );
+  }, 0);
+}
+
 async function triggerSlowResource() {
   setStatus("Requesting delayed GET /api/fault/slow (~250ms)...");
   try {
@@ -753,7 +1205,85 @@ async function triggerSlowResource() {
       `Received HTTP ${response.status} from /api/fault/slow (${data?.delayMs ?? 250}ms server delay) for resource timing.`
     );
   } catch (err) {
-    setStatus(`Fetch to /api/fault/slow threw: ${err?.message || err}`);
+    const msg = err instanceof Error ? err.message : String(err);
+    setStatus(`Fetch to /api/fault/slow threw: ${msg}`);
+  }
+}
+
+function triggerNoiseFlood() {
+  noiseBatchCounter += 1;
+  const beforeDropped = ringBuffer.droppedCount;
+  const beforeDroppedHigh = ringBuffer.droppedHighSeverityCount;
+  const beforeDeduped = ringBuffer.deduplicatedCount;
+  const baseMs = performance.now();
+
+  // 5 repeated low-severity keepalive pings (identical signature) +
+  // 5 distinct low-severity beacon pings (unique paths) = 10 total noisy events.
+  for (let i = 1; i <= 10; i += 1) {
+    const isRepeated = i <= 5;
+    const urlPath = isRepeated
+      ? "/api/telemetry/keepalive?channel=poll"
+      : `/api/telemetry/beacon/${noiseBatchCounter}/${i - 5}`;
+    const classified = classifyPerformanceEntry({
+      entryType: "resource",
+      name: `${window.location.origin}${urlPath}`,
+      initiatorType: "fetch",
+      duration: 215 + i * 3,
+      transferSize: 128,
+      responseStatus: 200,
+      startTime: baseMs + i,
+    });
+    if (classified) {
+      ringBuffer.push(classified);
+    }
+  }
+
+  const deltaDropped = ringBuffer.droppedCount - beforeDropped;
+  const deltaDroppedHigh = ringBuffer.droppedHighSeverityCount - beforeDroppedHigh;
+  const deltaDeduped = ringBuffer.deduplicatedCount - beforeDeduped;
+  const policy = ringBuffer.policy;
+
+  appendWireLog(
+    `[NOISE-FLOOD #${noiseBatchCounter}] pushed 10 low-severity resource-timing events (mode=${policy.pinHighSeverity ? "severity-pinning-dedup" : "fifo"}, overwritten=+${deltaDropped}, severeEvicted=+${deltaDroppedHigh}, deduped=+${deltaDeduped})`
+  );
+  renderWorkbench();
+
+  if (policy.pinHighSeverity) {
+    setStatus(
+      `Flooded 10 noisy events with Severity-Pinning Deduplicator ON: ${deltaDeduped} collapsed by signature, ${deltaDropped} low-severity overwritten, ${deltaDroppedHigh} severe fault(s) evicted.`
+    );
+  } else {
+    setStatus(
+      `Flooded 10 noisy events in FIFO mode (${ringBuffer.maxSize}-slot capacity): ${deltaDropped} event(s) overwritten (${deltaDroppedHigh} severe fault(s) evicted). Toggle Severity-Pinning Deduplicator to compare.`
+    );
+  }
+}
+
+async function inspectEdgeReportCollector() {
+  setStatus("Querying GET /api/report-collector/recent...");
+  try {
+    const response = await nativeFetch("/api/report-collector/recent", {
+      cache: "no-store",
+    });
+    const data = await response.json();
+    const count = Number(data?.count ?? 0);
+    const batches = Array.isArray(data?.batches) ? data.batches : [];
+    appendWireLog(
+      `[EDGE-COLLECTOR] GET /api/report-collector/recent -> HTTP ${response.status} (${count} batch(es) in ephemeral isolate)`
+    );
+    for (const batch of batches.slice(0, 3)) {
+      appendWireLog(
+        `[EDGE-COLLECTOR] batch=${batch.id} receivedAt=${batch.receivedAt} reports=${batch.reportCount} bytes=${batch.byteLength}`
+      );
+    }
+    setStatus(
+      count > 0
+        ? `Edge collector holds ${count} recent report batch(es) in this Worker isolate (details added to HTTP Wire Log).`
+        : "Edge collector currently holds 0 report batches in this Worker isolate (browsers batch Reporting-Endpoints POSTs asynchronously after CSP violations)."
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    setStatus(`Failed to query /api/report-collector/recent: ${msg}`);
   }
 }
 
@@ -796,6 +1326,7 @@ function resetWorkbench() {
   }
   clsInjectionCount = 0;
   frameCounter = 0;
+  noiseBatchCounter = 0;
   if (els.clsBannerSlot) {
     els.clsBannerSlot.replaceChildren();
   }
@@ -806,45 +1337,59 @@ function resetWorkbench() {
   wireLogs.length = 0;
   recentCspByKey.clear();
   recentCspBlockedUrls.clear();
+  recentZeroStatusFetches.length = 0;
   renderWireLog();
   renderWorkbench();
   setStatus("Cleared ring buffer, wire log, and injected layout shift banners.");
 }
 
+/**
+ * @param {string | number} nextCapacity
+ */
 function resizeRingBuffer(nextCapacity) {
   const capacity = Number(nextCapacity);
   if (!Number.isInteger(capacity) || capacity < 1) {
     return;
   }
-  const existing = ringBuffer.toArray();
-  const nextBuffer = createRingBuffer(capacity);
-  for (const entry of existing) {
-    nextBuffer.push({
-      category: entry.category,
-      severity: entry.severity,
-      atMs: entry.atMs,
-      timestamp: entry.timestamp,
-      summary: entry.summary,
-      detail: entry.detail,
-    });
-  }
-  ringBuffer = nextBuffer;
+  ringBuffer.resize(capacity);
   appendWireLog(
-    `[BUFFER-RESIZE] capacity set to ${capacity} slots (${ringBuffer.size} retained, ${ringBuffer.droppedCount} dropped)`
+    `[BUFFER-RESIZE] capacity set to ${capacity} slots (${ringBuffer.size} retained, ${ringBuffer.droppedCount} dropped, ${ringBuffer.droppedHighSeverityCount} severe dropped; seq preserved)`
   );
   renderWorkbench();
   setStatus(
-    `Ring buffer capacity set to ${capacity} slots (${ringBuffer.size} retained, ${ringBuffer.droppedCount} overwritten).`
+    `Ring buffer resized to ${capacity} slots preserving original seq IDs (${ringBuffer.size} retained, ${ringBuffer.droppedCount} overwritten).`
+  );
+}
+
+/**
+ * @param {boolean} enabled
+ */
+function toggleSeverityPinningDeduplicator(enabled) {
+  const policy = ringBuffer.setPolicy({
+    deduplicate: enabled,
+    pinHighSeverity: enabled,
+  });
+  appendWireLog(
+    `[BUFFER-POLICY] deduplicate=${policy.deduplicate} pinHighSeverity=${policy.pinHighSeverity}`
+  );
+  renderWorkbench();
+  setStatus(
+    enabled
+      ? "Severity-Pinning Deduplicator enabled: repeated identical signatures collapse (occurrences++) and high-severity faults are pinned against low-severity noise floods."
+      : "Switched back to standard FIFO overwrite mode."
   );
 }
 
 function highlightStaticCodeBlocks() {
   document.querySelectorAll(".blueprint-code code").forEach((codeEl) => {
-    highlightElement(codeEl);
+    if (codeEl instanceof HTMLElement) {
+      highlightElement(codeEl);
+    }
   });
 }
 
 function init() {
+  setupEmbedBridge();
   highlightStaticCodeBlocks();
   instrumentFetch();
   attachObservers();
@@ -852,19 +1397,31 @@ function init() {
   renderPolicyConfig();
   renderWireLog();
   renderWorkbench();
+  void fetchLivePolicyHeaders();
 
   els.btnTriggerLoaf?.addEventListener("click", triggerLongFrame);
   els.btnTriggerCls?.addEventListener("click", triggerLayoutShift);
   els.btnTrigger500?.addEventListener("click", triggerHttp500Fault);
   els.btnTriggerCsp?.addEventListener("click", triggerCspViolation);
+  els.btnTriggerOpaque?.addEventListener("click", triggerCrossOriginOpaqueFault);
+  els.btnTriggerConsoleError?.addEventListener("click", triggerConsoleErrorFault);
+  els.btnTriggerRejection?.addEventListener("click", triggerUnhandledRejectionFault);
   els.btnTriggerSlow?.addEventListener("click", triggerSlowResource);
+  els.btnTriggerNoiseFlood?.addEventListener("click", triggerNoiseFlood);
+  els.btnCheckCollector?.addEventListener("click", inspectEdgeReportCollector);
   els.btnDownloadBundle?.addEventListener("click", downloadFaultBundle);
   els.btnCopyJson?.addEventListener("click", copyBundleJson);
   els.btnResetAll?.addEventListener("click", resetWorkbench);
   els.bufferCapacitySelect?.addEventListener("change", (event) => {
     const target = event.target;
-    if (target && "value" in target) {
+    if (target instanceof HTMLSelectElement) {
       resizeRingBuffer(target.value);
+    }
+  });
+  els.dedupPinToggle?.addEventListener("change", (event) => {
+    const target = event.target;
+    if (target instanceof HTMLInputElement) {
+      toggleSeverityPinningDeduplicator(target.checked);
     }
   });
 }

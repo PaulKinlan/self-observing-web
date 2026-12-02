@@ -97,6 +97,7 @@ describe("CSP-safe syntax highlighter", () => {
   it("keeps public client scripts and HTML free of unsafe HTML/script sinks", () => {
     const files = [
       "public/app.js",
+      "public/opaque-probe.js",
       "public/lib/fault-bundle.js",
       "public/lib/syntax-highlight.js",
     ];

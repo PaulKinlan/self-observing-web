@@ -20,10 +20,21 @@ export const TELEMETRY_CATEGORIES = Object.freeze([
   "resource-timing",
 ]);
 
-const CATEGORY_SET = new Set(TELEMETRY_CATEGORIES);
-const FAULT_SET = new Set(FAULT_CATEGORIES);
+const CATEGORY_SET = new Set(/** @type {readonly string[]} */ (TELEMETRY_CATEGORIES));
+const FAULT_SET = new Set(/** @type {readonly string[]} */ (FAULT_CATEGORIES));
 const SEVERITY_SET = new Set(["low", "medium", "high"]);
 
+/** @type {Record<string, number>} */
+const SEVERITY_RANK = {
+  low: 1,
+  medium: 2,
+  high: 3,
+};
+
+/**
+ * @param {unknown} value
+ * @returns {number}
+ */
 function roundMs(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) {
@@ -32,6 +43,10 @@ function roundMs(value) {
   return Math.round(num * 100) / 100;
 }
 
+/**
+ * @param {unknown} value
+ * @returns {number | null}
+ */
 function maybeRound(value) {
   if (value === null || value === undefined) {
     return null;
@@ -43,6 +58,10 @@ function maybeRound(value) {
   return Math.round(num * 100) / 100;
 }
 
+/**
+ * @param {unknown} value
+ * @returns {number}
+ */
 function roundScore(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) {
@@ -51,6 +70,10 @@ function roundScore(value) {
   return Math.round(num * 10000) / 10000;
 }
 
+/**
+ * @param {unknown} input
+ * @returns {string}
+ */
 function shortUrl(input) {
   if (!input) {
     return "(unknown)";
@@ -67,6 +90,125 @@ function shortUrl(input) {
   }
 }
 
+/**
+ * Normalizes a CSP blockedURI or fetch target URL to origin + pathname (dropping query/hash)
+ * so deduplication does not collapse distinct paths on the same origin.
+ *
+ * @param {unknown} uri
+ * @param {string} [baseUrl]
+ * @returns {string}
+ */
+export function normalizeCspDedupTarget(uri, baseUrl = "https://placeholder.local/") {
+  if (!uri) {
+    return "inline";
+  }
+  const raw = String(uri).trim();
+  if (!raw) {
+    return "inline";
+  }
+  try {
+    const parsed = new URL(raw, baseUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Returns true if a reported CSP blockedURI corresponds to a rejected fetch targetUrl.
+ * Matches exact origin + pathname; only falls back to origin-only matching when the browser
+ * emitted a pathless cross-origin blockedURI (per CSP3 cross-origin URL stripping).
+ *
+ * @param {string} blockedUri
+ * @param {string} targetUrl
+ * @param {string} [documentOrigin]
+ * @returns {boolean}
+ */
+export function cspTargetMatches(
+  blockedUri,
+  targetUrl,
+  documentOrigin = "https://placeholder.local"
+) {
+  if (!blockedUri || !targetUrl) {
+    return false;
+  }
+  if (blockedUri === targetUrl) {
+    return true;
+  }
+  const baseUrl = `${documentOrigin.replace(/\/$/, "")}/`;
+  const normBlocked = normalizeCspDedupTarget(blockedUri, baseUrl);
+  const normTarget = normalizeCspDedupTarget(targetUrl, baseUrl);
+  if (normBlocked === normTarget) {
+    return true;
+  }
+  try {
+    const parsedBlocked = new URL(blockedUri, baseUrl);
+    const parsedTarget = new URL(targetUrl, baseUrl);
+    const blockedHasExplicitPath =
+      parsedBlocked.pathname !== "/" && parsedBlocked.pathname.length > 1;
+    const isCrossOrigin = parsedBlocked.origin !== documentOrigin;
+    if (!blockedHasExplicitPath && isCrossOrigin && parsedBlocked.origin === parsedTarget.origin) {
+      return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Computes an approximate CLS score (impactFraction * distanceFraction) for browsers
+ * lacking the native Layout Instability API (`layout-shift` PerformanceObserver).
+ *
+ * @param {{ left: number; top: number; right?: number; bottom?: number; width: number; height: number }} beforeRect
+ * @param {{ left: number; top: number; right?: number; bottom?: number; width: number; height: number }} afterRect
+ * @param {{ width: number; height: number }} viewport
+ * @returns {{ value: number; impactFraction: number; distanceFraction: number }}
+ */
+export function computeFallbackClsScore(beforeRect, afterRect, viewport) {
+  const vw = Math.max(1, Number(viewport?.width || 1));
+  const vh = Math.max(1, Number(viewport?.height || 1));
+
+  const clampRect = (
+    /** @type {{ left: number; top: number; right?: number; bottom?: number; width: number; height: number }} */ rect
+  ) => {
+    const left = Math.max(0, Math.min(vw, Number(rect.left || 0)));
+    const top = Math.max(0, Math.min(vh, Number(rect.top || 0)));
+    const rawRight =
+      typeof rect.right === "number" ? rect.right : Number(rect.left || 0) + Number(rect.width || 0);
+    const rawBottom =
+      typeof rect.bottom === "number"
+        ? rect.bottom
+        : Number(rect.top || 0) + Number(rect.height || 0);
+    const right = Math.max(left, Math.min(vw, rawRight));
+    const bottom = Math.max(top, Math.min(vh, rawBottom));
+    return { left, top, right, bottom };
+  };
+
+  const b = clampRect(beforeRect);
+  const a = clampRect(afterRect);
+
+  const unionLeft = Math.min(b.left, a.left);
+  const unionTop = Math.min(b.top, a.top);
+  const unionRight = Math.max(b.right, a.right);
+  const unionBottom = Math.max(b.bottom, a.bottom);
+
+  const unionArea = Math.max(0, unionRight - unionLeft) * Math.max(0, unionBottom - unionTop);
+  const impactFraction = Math.min(1, roundScore(unionArea / (vw * vh)));
+
+  const deltaX = Math.abs(Number(afterRect.left || 0) - Number(beforeRect.left || 0));
+  const deltaY = Math.abs(Number(afterRect.top || 0) - Number(beforeRect.top || 0));
+  const maxDimension = Math.max(vw, vh);
+  const distanceFraction = Math.min(1, roundScore(Math.max(deltaX, deltaY) / maxDimension));
+  const value = Math.min(1, roundScore(impactFraction * distanceFraction));
+
+  return { value, impactFraction, distanceFraction };
+}
+
+/**
+ * @param {unknown} error
+ * @returns {string}
+ */
 function errorMessage(error) {
   if (!error) {
     return "Unknown error";
@@ -80,6 +222,10 @@ function errorMessage(error) {
   return String(error);
 }
 
+/**
+ * @param {unknown} node
+ * @returns {string | null}
+ */
 function describeNode(node) {
   if (!node) {
     return null;
@@ -88,17 +234,23 @@ function describeNode(node) {
     return node;
   }
   if (typeof node === "object") {
-    const tag = typeof node.nodeName === "string" ? node.nodeName.toLowerCase() : "element";
-    const id = typeof node.id === "string" && node.id ? `#${node.id}` : "";
+    const rec = /** @type {Record<string, unknown>} */ (node);
+    const tag = typeof rec.nodeName === "string" ? rec.nodeName.toLowerCase() : "element";
+    const id = typeof rec.id === "string" && rec.id ? `#${rec.id}` : "";
     const className =
-      typeof node.className === "string" && node.className.trim()
-        ? `.${node.className.trim().split(/\s+/).slice(0, 2).join(".")}`
+      typeof rec.className === "string" && rec.className.trim()
+        ? `.${rec.className.trim().split(/\s+/).slice(0, 2).join(".")}`
         : "";
     return `${tag}${id}${className}`;
   }
   return String(node);
 }
 
+/**
+ * @template T
+ * @param {T} value
+ * @returns {T}
+ */
 function clonePlain(value) {
   if (value === null || value === undefined) {
     return value;
@@ -107,20 +259,26 @@ function clonePlain(value) {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => clonePlain(item));
+    return /** @type {T} */ (value.map((item) => clonePlain(item)));
   }
+  /** @type {Record<string, unknown>} */
   const out = {};
   for (const [k, v] of Object.entries(value)) {
     if (typeof v !== "function" && typeof v !== "symbol" && v !== undefined) {
       out[k] = clonePlain(v);
     }
   }
-  return out;
+  return /** @type {T} */ (out);
 }
 
+/**
+ * @param {unknown} severity
+ * @param {string} category
+ * @returns {"low" | "medium" | "high"}
+ */
 function normalizeSeverity(severity, category) {
   if (typeof severity === "string" && SEVERITY_SET.has(severity)) {
-    return severity;
+    return /** @type {"low" | "medium" | "high"} */ (severity);
   }
   if (category === "resource-timing") {
     return "low";
@@ -131,6 +289,9 @@ function normalizeSeverity(severity, category) {
   return "high";
 }
 
+/**
+ * @returns {Record<import("./fault-bundle.d.ts").TelemetryCategory, number>}
+ */
 function emptyCounts() {
   return {
     loaf: 0,
@@ -143,19 +304,155 @@ function emptyCounts() {
 }
 
 /**
- * Creates a bounded circular ring buffer storing categorized runtime telemetry events.
- * Overwrites the oldest slot in O(1) once capacity is reached.
+ * Computes a deterministic deduplication signature for a telemetry event.
+ *
+ * @param {{ category: string; summary?: string; detail?: Record<string, unknown> }} event
+ * @returns {string}
  */
-export function createRingBuffer(maxSize = DEFAULT_RING_BUFFER_SIZE) {
+export function computeEventSignature(event) {
+  const category = String(event?.category || "unknown");
+  const detail = event?.detail && typeof event.detail === "object" ? event.detail : {};
+
+  if (category === "network-error") {
+    return [
+      category,
+      String(detail.method || "GET").toUpperCase(),
+      shortUrl(detail.url),
+      String(detail.status ?? 0),
+      String(detail.error || ""),
+    ].join("|");
+  }
+  if (category === "csp-violation") {
+    return [
+      category,
+      String(detail.effectiveDirective || "unknown"),
+      normalizeCspDedupTarget(detail.blockedURI || ""),
+    ].join("|");
+  }
+  if (category === "resource-timing") {
+    return [
+      category,
+      shortUrl(detail.name),
+      String(detail.initiatorType || "other"),
+    ].join("|");
+  }
+  if (category === "loaf") {
+    const scripts = Array.isArray(detail.scripts) ? detail.scripts : [];
+    const firstScript = /** @type {Record<string, unknown> | undefined} */ (scripts[0]);
+    const site = String(
+      firstScript?.sourceFunctionName || firstScript?.invoker || detail.entryType || "main"
+    );
+    return `${category}|${String(detail.entryType || "loaf")}|${site}`;
+  }
+  if (category === "cls") {
+    const sources = Array.isArray(detail.sources) ? detail.sources : [];
+    const nodes = sources
+      .map((s) => (s && typeof s === "object" ? String(/** @type {Record<string, unknown>} */ (s).node || "") : ""))
+      .filter(Boolean)
+      .join(",");
+    return `${category}|${nodes || "viewport"}`;
+  }
+  if (category === "console-error") {
+    return [
+      category,
+      String(detail.source || "console.error"),
+      String(detail.message || event.summary || "").slice(0, 80),
+    ].join("|");
+  }
+  return `${category}|${String(event?.summary || "")}`;
+}
+
+/**
+ * Creates a bounded circular ring buffer storing categorized runtime telemetry events.
+ * Overwrites the oldest slot in O(1) in FIFO mode, or collapses identical signatures
+ * and pins high-severity faults when deduplication / severity pinning are enabled.
+ *
+ * @param {number} [maxSize]
+ * @param {{ deduplicate?: boolean; pinHighSeverity?: boolean }} [options]
+ * @returns {import("./fault-bundle.d.ts").RingBuffer}
+ */
+export function createRingBuffer(maxSize = DEFAULT_RING_BUFFER_SIZE, options = {}) {
   if (typeof maxSize !== "number" || !Number.isInteger(maxSize) || maxSize < 1) {
     throw new RangeError("maxSize must be a positive integer");
   }
 
-  const slots = new Array(maxSize);
+  let capacity = maxSize;
+  /** @type {Array<import("./fault-bundle.d.ts").TelemetryEventRecord | undefined>} */
+  let slots = new Array(capacity);
   let head = 0;
   let count = 0;
   let totalSeen = 0;
+  let droppedCount = 0;
+  let droppedHighSeverityCount = 0;
+  let deduplicatedCount = 0;
 
+  let deduplicate = Boolean(options?.deduplicate);
+  let pinHighSeverity = Boolean(options?.pinHighSeverity);
+
+  /**
+   * Reads retained records in chronological order without cloning.
+   * @returns {import("./fault-bundle.d.ts").TelemetryEventRecord[]}
+   */
+  function orderedRecords() {
+    /** @type {import("./fault-bundle.d.ts").TelemetryEventRecord[]} */
+    const list = [];
+    for (let i = 0; i < count; i += 1) {
+      const idx = (head - count + capacity + i) % capacity;
+      const item = slots[idx];
+      if (item) {
+        list.push(item);
+      }
+    }
+    return list;
+  }
+
+  /**
+   * Rebuilds internal ring slots from an ordered list of retained records.
+   * @param {import("./fault-bundle.d.ts").TelemetryEventRecord[]} list
+   * @param {number} nextCapacity
+   */
+  function loadOrdered(list, nextCapacity) {
+    capacity = nextCapacity;
+    slots = new Array(capacity);
+    const retained = list.slice(0, capacity);
+    for (let i = 0; i < retained.length; i += 1) {
+      slots[i] = retained[i];
+    }
+    count = retained.length;
+    head = count % capacity;
+  }
+
+  /**
+   * Chooses the index in an ordered list to evict under severity-pinning policy.
+   * Returns -1 if incoming low/medium event must be dropped because all slots are pinned high.
+   *
+   * @param {import("./fault-bundle.d.ts").TelemetryEventRecord[]} list
+   * @param {"low" | "medium" | "high" | null} incomingSeverity
+   * @returns {number}
+   */
+  function chooseEvictionIndex(list, incomingSeverity) {
+    if (!pinHighSeverity) {
+      return 0;
+    }
+    const lowIdx = list.findIndex((item) => item.severity === "low");
+    if (lowIdx !== -1) {
+      return lowIdx;
+    }
+    const medIdx = list.findIndex((item) => item.severity === "medium");
+    if (medIdx !== -1) {
+      return medIdx;
+    }
+    // Every retained slot is high-severity.
+    if (incomingSeverity === "low" || incomingSeverity === "medium") {
+      return -1;
+    }
+    return 0;
+  }
+
+  /**
+   * @param {import("./fault-bundle.d.ts").TelemetryEventInput} event
+   * @returns {import("./fault-bundle.d.ts").TelemetryEventRecord}
+   */
   function push(event) {
     if (!event || typeof event !== "object") {
       throw new TypeError("Event must be an object");
@@ -167,43 +464,149 @@ export function createRingBuffer(maxSize = DEFAULT_RING_BUFFER_SIZE) {
     }
 
     totalSeen += 1;
+    const normalizedSeverity = normalizeSeverity(event.severity, event.category);
+    const timestamp =
+      typeof event.timestamp === "string" && event.timestamp.length > 0
+        ? event.timestamp
+        : new Date().toISOString();
+    const atMs = maybeRound(event.atMs);
+    const summary = String(event.summary || event.category);
+    const detail =
+      event.detail && typeof event.detail === "object" ? clonePlain(event.detail) : {};
+
+    if (deduplicate) {
+      const incomingSig = computeEventSignature({ category: event.category, summary, detail });
+      for (let i = count - 1; i >= 0; i -= 1) {
+        const idx = (head - count + capacity + i) % capacity;
+        const existing = slots[idx];
+        if (existing && computeEventSignature(existing) === incomingSig) {
+          deduplicatedCount += 1;
+          const nextSeverity =
+            SEVERITY_RANK[normalizedSeverity] > SEVERITY_RANK[existing.severity]
+              ? normalizedSeverity
+              : existing.severity;
+          /** @type {import("./fault-bundle.d.ts").TelemetryEventRecord} */
+          const merged = {
+            ...existing,
+            severity: nextSeverity,
+            occurrences: (existing.occurrences ?? 1) + 1,
+            lastSeq: totalSeen,
+            lastTimestamp: timestamp,
+            lastAtMs: atMs,
+          };
+          slots[idx] = merged;
+          return clonePlain(merged);
+        }
+      }
+    }
+
+    /** @type {import("./fault-bundle.d.ts").TelemetryEventRecord} */
     const entry = {
       seq: totalSeen,
       category: event.category,
-      severity: normalizeSeverity(event.severity, event.category),
-      atMs: maybeRound(event.atMs),
-      timestamp:
-        typeof event.timestamp === "string" && event.timestamp.length > 0
-          ? event.timestamp
-          : new Date().toISOString(),
-      summary: String(event.summary || event.category),
-      detail:
-        event.detail && typeof event.detail === "object"
-          ? clonePlain(event.detail)
-          : {},
+      severity: normalizedSeverity,
+      atMs,
+      timestamp,
+      summary,
+      detail,
+      ...(deduplicate ? { occurrences: 1 } : {}),
     };
 
-    slots[head] = entry;
-    head = (head + 1) % maxSize;
-    if (count < maxSize) {
+    if (count < capacity) {
+      slots[head] = entry;
+      head = (head + 1) % capacity;
       count += 1;
+      return clonePlain(entry);
     }
 
+    if (!pinHighSeverity) {
+      const evicted = slots[head];
+      droppedCount += 1;
+      if (evicted && evicted.severity === "high") {
+        droppedHighSeverityCount += 1;
+      }
+      slots[head] = entry;
+      head = (head + 1) % capacity;
+      return clonePlain(entry);
+    }
+
+    const list = orderedRecords();
+    const victimIdx = chooseEvictionIndex(list, normalizedSeverity);
+    if (victimIdx === -1) {
+      // All slots contain pinned high-severity faults; drop incoming lower-severity noise.
+      droppedCount += 1;
+      return clonePlain(entry);
+    }
+
+    const [evicted] = list.splice(victimIdx, 1);
+    droppedCount += 1;
+    if (evicted && evicted.severity === "high") {
+      droppedHighSeverityCount += 1;
+    }
+    list.push(entry);
+    loadOrdered(list, capacity);
     return clonePlain(entry);
   }
 
-  function toArray() {
-    const result = [];
-    for (let i = 0; i < count; i += 1) {
-      const idx = (head - count + maxSize + i) % maxSize;
-      result.push(clonePlain(slots[idx]));
+  /**
+   * Resizes the ring buffer while preserving each retained event's original `seq`
+   * and lifetime `totalSeen` / `droppedCount` / `droppedHighSeverityCount` history.
+   *
+   * @param {number} newCapacity
+   * @returns {void}
+   */
+  function resize(newCapacity) {
+    if (typeof newCapacity !== "number" || !Number.isInteger(newCapacity) || newCapacity < 1) {
+      throw new RangeError("newCapacity must be a positive integer");
     }
-    return result;
+
+    const list = orderedRecords();
+    while (list.length > newCapacity) {
+      const victimIdx = chooseEvictionIndex(list, null);
+      const removeIdx = victimIdx === -1 ? 0 : victimIdx;
+      const [evicted] = list.splice(removeIdx, 1);
+      droppedCount += 1;
+      if (evicted && evicted.severity === "high") {
+        droppedHighSeverityCount += 1;
+      }
+    }
+
+    loadOrdered(list, newCapacity);
   }
 
+  /**
+   * Updates deduplication and severity-pinning policy without clearing retained events.
+   *
+   * @param {{ deduplicate?: boolean; pinHighSeverity?: boolean }} nextPolicy
+   * @returns {{ deduplicate: boolean; pinHighSeverity: boolean }}
+   */
+  function setPolicy(nextPolicy) {
+    if (nextPolicy && typeof nextPolicy === "object") {
+      if (typeof nextPolicy.deduplicate === "boolean") {
+        deduplicate = nextPolicy.deduplicate;
+      }
+      if (typeof nextPolicy.pinHighSeverity === "boolean") {
+        pinHighSeverity = nextPolicy.pinHighSeverity;
+      }
+    }
+    return { deduplicate, pinHighSeverity };
+  }
+
+  /**
+   * @returns {import("./fault-bundle.d.ts").TelemetryEventRecord[]}
+   */
+  function toArray() {
+    return orderedRecords().map((item) => clonePlain(item));
+  }
+
+  /**
+   * @param {(entry: import("./fault-bundle.d.ts").TelemetryEventRecord) => boolean} predicate
+   * @param {(entry: import("./fault-bundle.d.ts").TelemetryEventRecord) => Partial<import("./fault-bundle.d.ts").TelemetryEventRecord> | void} updater
+   * @returns {import("./fault-bundle.d.ts").TelemetryEventRecord | null}
+   */
   function updateLatest(predicate, updater) {
     for (let i = count - 1; i >= 0; i -= 1) {
-      const idx = (head - count + maxSize + i) % maxSize;
+      const idx = (head - count + capacity + i) % capacity;
       const current = slots[idx];
       if (current && predicate(clonePlain(current))) {
         const updated = updater(clonePlain(current));
@@ -217,17 +620,38 @@ export function createRingBuffer(maxSize = DEFAULT_RING_BUFFER_SIZE) {
                 ? clonePlain(updated.detail)
                 : current.detail,
           };
-          return clonePlain(slots[idx]);
+          return clonePlain(/** @type {import("./fault-bundle.d.ts").TelemetryEventRecord} */ (slots[idx]));
         }
       }
     }
     return null;
   }
 
+  /**
+   * Removes the most recent entry matching `predicate` (used for reconciling superseded duplicates).
+   *
+   * @param {(entry: import("./fault-bundle.d.ts").TelemetryEventRecord) => boolean} predicate
+   * @returns {import("./fault-bundle.d.ts").TelemetryEventRecord | null}
+   */
+  function removeLatest(predicate) {
+    const list = orderedRecords();
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      if (predicate(clonePlain(list[i]))) {
+        const [removed] = list.splice(i, 1);
+        loadOrdered(list, capacity);
+        return clonePlain(removed);
+      }
+    }
+    return null;
+  }
+
+  /**
+   * @returns {Record<import("./fault-bundle.d.ts").TelemetryCategory, number>}
+   */
   function countsByCategory() {
     const counts = emptyCounts();
     for (let i = 0; i < count; i += 1) {
-      const idx = (head - count + maxSize + i) % maxSize;
+      const idx = (head - count + capacity + i) % capacity;
       const entry = slots[idx];
       if (entry && Object.prototype.hasOwnProperty.call(counts, entry.category)) {
         counts[entry.category] += 1;
@@ -241,11 +665,14 @@ export function createRingBuffer(maxSize = DEFAULT_RING_BUFFER_SIZE) {
     head = 0;
     count = 0;
     totalSeen = 0;
+    droppedCount = 0;
+    droppedHighSeverityCount = 0;
+    deduplicatedCount = 0;
   }
 
   return {
     get maxSize() {
-      return maxSize;
+      return capacity;
     },
     get size() {
       return count;
@@ -254,10 +681,22 @@ export function createRingBuffer(maxSize = DEFAULT_RING_BUFFER_SIZE) {
       return totalSeen;
     },
     get droppedCount() {
-      return totalSeen - count;
+      return droppedCount;
+    },
+    get droppedHighSeverityCount() {
+      return droppedHighSeverityCount;
+    },
+    get deduplicatedCount() {
+      return deduplicatedCount;
+    },
+    get policy() {
+      return { deduplicate, pinHighSeverity };
     },
     push,
+    resize,
+    setPolicy,
     updateLatest,
+    removeLatest,
     toArray,
     countsByCategory,
     clear,
@@ -267,6 +706,9 @@ export function createRingBuffer(maxSize = DEFAULT_RING_BUFFER_SIZE) {
 /**
  * Classifies PerformanceObserver entries (LoAF, longtask fallback, layout-shift, slow resource).
  * Returns null for entries below fault/observation thresholds.
+ *
+ * @param {Record<string, unknown>} entry
+ * @returns {import("./fault-bundle.d.ts").TelemetryEventInput | null}
  */
 export function classifyPerformanceEntry(entry) {
   if (!entry || typeof entry !== "object") {
@@ -290,14 +732,17 @@ export function classifyPerformanceEntry(entry) {
         : Math.max(0, durationMs - LOAF_THRESHOLD_MS)
     );
     const scripts = Array.isArray(entry.scripts)
-      ? entry.scripts.slice(0, 5).map((script) => ({
-          invoker: String(script?.invoker || ""),
-          invokerType: String(script?.invokerType || ""),
-          sourceURL: String(script?.sourceURL || ""),
-          sourceFunctionName: String(script?.sourceFunctionName || ""),
-          durationMs: roundMs(script?.duration ?? 0),
-          executionStartMs: maybeRound(script?.executionStart),
-        }))
+      ? entry.scripts.slice(0, 5).map((rawScript) => {
+          const script = /** @type {Record<string, unknown>} */ (rawScript || {});
+          return {
+            invoker: String(script.invoker || ""),
+            invokerType: String(script.invokerType || ""),
+            sourceURL: String(script.sourceURL || ""),
+            sourceFunctionName: String(script.sourceFunctionName || ""),
+            durationMs: roundMs(script.duration ?? 0),
+            executionStartMs: maybeRound(script.executionStart),
+          };
+        })
       : [];
 
     return {
@@ -348,25 +793,34 @@ export function classifyPerformanceEntry(entry) {
       return null;
     }
     const sources = Array.isArray(entry.sources)
-      ? entry.sources.slice(0, 5).map((src) => ({
-          node: describeNode(src?.node),
-          previousRect: src?.previousRect
-            ? {
-                x: roundMs(src.previousRect.x),
-                y: roundMs(src.previousRect.y),
-                width: roundMs(src.previousRect.width),
-                height: roundMs(src.previousRect.height),
-              }
-            : null,
-          currentRect: src?.currentRect
-            ? {
-                x: roundMs(src.currentRect.x),
-                y: roundMs(src.currentRect.y),
-                width: roundMs(src.currentRect.width),
-                height: roundMs(src.currentRect.height),
-              }
-            : null,
-        }))
+      ? entry.sources.slice(0, 5).map((rawSrc) => {
+          const src = /** @type {Record<string, unknown>} */ (rawSrc || {});
+          const prev = /** @type {Record<string, unknown> | null} */ (
+            src.previousRect && typeof src.previousRect === "object" ? src.previousRect : null
+          );
+          const curr = /** @type {Record<string, unknown> | null} */ (
+            src.currentRect && typeof src.currentRect === "object" ? src.currentRect : null
+          );
+          return {
+            node: describeNode(src.node),
+            previousRect: prev
+              ? {
+                  x: roundMs(prev.x),
+                  y: roundMs(prev.y),
+                  width: roundMs(prev.width),
+                  height: roundMs(prev.height),
+                }
+              : null,
+            currentRect: curr
+              ? {
+                  x: roundMs(curr.x),
+                  y: roundMs(curr.y),
+                  width: roundMs(curr.width),
+                  height: roundMs(curr.height),
+                }
+              : null,
+          };
+        })
       : [];
 
     const severity = value >= 0.1 ? "high" : value >= 0.025 ? "medium" : "low";
@@ -415,6 +869,9 @@ export function classifyPerformanceEntry(entry) {
 
 /**
  * Classifies an instrumented fetch() outcome into a network-error event when status >= 400 or fetch throws.
+ *
+ * @param {import("./fault-bundle.d.ts").FetchOutcomeInput} input
+ * @returns {import("./fault-bundle.d.ts").TelemetryEventInput | null}
  */
 export function classifyFetchOutcome(input) {
   if (!input || typeof input !== "object") {
@@ -463,7 +920,65 @@ export function classifyFetchOutcome(input) {
 }
 
 /**
+ * Classifies a cross-origin opaque probe result comparing same-origin telemetry against
+ * an opaque-origin sandboxed frame lacking Timing-Allow-Origin.
+ *
+ * @param {import("./fault-bundle.d.ts").OpaqueFaultInput} input
+ * @returns {import("./fault-bundle.d.ts").TelemetryEventInput | null}
+ */
+export function classifyOpaqueFault(input) {
+  if (!input || typeof input !== "object") {
+    return null;
+  }
+  const targetUrl = String(input.targetUrl || "/api/fault/opaque-resource");
+  const redactedFields = Array.isArray(input.redactedTimingFields)
+    ? input.redactedTimingFields.map(String)
+    : [];
+  const sameOriginStatus =
+    typeof input.sameOriginStatus === "number" ? input.sameOriginStatus : null;
+  const crossOriginStatus =
+    typeof input.crossOriginStatus === "number" ? input.crossOriginStatus : 0;
+
+  return {
+    category: "network-error",
+    severity: "high",
+    atMs: maybeRound(input.atMs),
+    timestamp:
+      typeof input.timestamp === "string" && input.timestamp.length > 0
+        ? input.timestamp
+        : undefined,
+    summary: `Cross-origin opaque redaction on ${shortUrl(targetUrl)} (status=${crossOriginStatus} vs same-origin ${sameOriginStatus ?? "n/a"})`,
+    detail: {
+      url: targetUrl,
+      method: "GET",
+      status: crossOriginStatus,
+      statusText: "",
+      durationMs: roundMs(input.durationMs ?? 0),
+      requestId: null,
+      error: "Cross-origin opaque response (Timing-Allow-Origin absent; status, body, and timing fields redacted)",
+      responseBodySnippet: null,
+      opaqueBoundary: {
+        frameOrigin: String(input.frameOrigin || "null"),
+        responseType: String(input.crossOriginResponseType || "opaque"),
+        visibleHeaderCount: Number(input.visibleHeaderCount ?? 0),
+        bodyLength: Number(input.bodyLength ?? 0),
+        redactedTimingFields: redactedFields,
+        parentAccessError: input.parentAccessError ? String(input.parentAccessError) : null,
+        sameOriginBaseline: {
+          status: sameOriginStatus,
+          responseType: String(input.sameOriginResponseType || "basic"),
+          requestId: input.sameOriginRequestId ? String(input.sameOriginRequestId) : null,
+        },
+      },
+    },
+  };
+}
+
+/**
  * Classifies SecurityPolicyViolationEvent or ReportingObserver csp-violation reports.
+ *
+ * @param {Record<string, unknown>} reportOrEvent
+ * @returns {import("./fault-bundle.d.ts").TelemetryEventInput | null}
  */
 export function classifyCspReport(reportOrEvent) {
   if (!reportOrEvent || typeof reportOrEvent !== "object") {
@@ -471,8 +986,10 @@ export function classifyCspReport(reportOrEvent) {
   }
 
   const fromReportingObserver =
-    reportOrEvent.body && typeof reportOrEvent.body === "object";
-  const body = fromReportingObserver ? reportOrEvent.body : reportOrEvent;
+    Boolean(reportOrEvent.body && typeof reportOrEvent.body === "object");
+  const body = /** @type {Record<string, unknown>} */ (
+    fromReportingObserver ? reportOrEvent.body : reportOrEvent
+  );
 
   const blockedURI = String(body.blockedURL ?? body.blockedURI ?? "");
   const effectiveDirective = String(
@@ -512,6 +1029,9 @@ export function classifyCspReport(reportOrEvent) {
 
 /**
  * Classifies console.error or uncaught runtime error records.
+ *
+ * @param {import("./fault-bundle.d.ts").ConsoleErrorInput} input
+ * @returns {import("./fault-bundle.d.ts").TelemetryEventInput | null}
  */
 export function classifyConsoleError(input) {
   if (!input || typeof input !== "object") {
@@ -535,20 +1055,43 @@ export function classifyConsoleError(input) {
   };
 }
 
-function buildDiagnostics({ counts, timeline, clsScore, maxLoafDurationMs, dropped }) {
+/**
+ * @param {{
+ *   counts: Record<import("./fault-bundle.d.ts").TelemetryCategory, number>;
+ *   timeline: import("./fault-bundle.d.ts").TelemetryEventRecord[];
+ *   clsScore: number;
+ *   maxLoafDurationMs: number;
+ *   dropped: number;
+ *   droppedHighSeverityCount: number;
+ * }} params
+ * @returns {import("./fault-bundle.d.ts").DiagnosticHint[]}
+ */
+function buildDiagnostics({
+  counts,
+  timeline,
+  clsScore,
+  maxLoafDurationMs,
+  dropped,
+  droppedHighSeverityCount,
+}) {
+  /** @type {import("./fault-bundle.d.ts").DiagnosticHint[]} */
   const diagnostics = [];
 
   if (counts["network-error"] > 0) {
     const firstNet = timeline.find((entry) => entry.category === "network-error");
+    const opaqueBoundary = firstNet?.detail?.opaqueBoundary;
     const statusLabel = firstNet?.detail?.status
       ? `HTTP ${firstNet.detail.status}`
-      : "network exception";
+      : opaqueBoundary
+        ? "cross-origin opaque response (status=0)"
+        : "network exception";
     diagnostics.push({
       category: "network-error",
       severity: "high",
       observation: `${counts["network-error"]} failed fetch response(s) captured (first: ${statusLabel} on ${shortUrl(firstNet?.detail?.url)}).`,
-      suggestedCheck:
-        "Inspect timeline[].detail.url, status, requestId, and responseBodySnippet against Worker route handlers and upstream responses.",
+      suggestedCheck: opaqueBoundary
+        ? "Inspect timeline[].detail.opaqueBoundary: cross-origin frames without Timing-Allow-Origin/CORS redact HTTP status, body, and ResourceTiming timestamps."
+        : "Inspect timeline[].detail.url, status, requestId, and responseBodySnippet against Worker route handlers and upstream responses.",
     });
   }
 
@@ -575,14 +1118,15 @@ function buildDiagnostics({ counts, timeline, clsScore, maxLoafDurationMs, dropp
 
   if (counts.cls > 0) {
     const firstCls = timeline.find((entry) => entry.category === "cls");
-    const nodes = (firstCls?.detail?.sources || [])
-      .map((s) => s.node)
+    const sources = Array.isArray(firstCls?.detail?.sources) ? firstCls.detail.sources : [];
+    const nodes = sources
+      .map((s) => (s && typeof s === "object" ? String(/** @type {Record<string, unknown>} */ (s).node || "") : ""))
       .filter(Boolean)
       .join(", ");
     diagnostics.push({
       category: "cls",
       severity: clsScore >= 0.1 ? "high" : "medium",
-      observation: `${counts.cls} un-buffered layout shift(s) recorded (cumulative score ${clsScore}${nodes ? `, shifted nodes: ${nodes}` : ""}).`,
+      observation: `${counts.cls} unexpected layout shift(s) (!hadRecentInput) recorded (cumulative score ${clsScore}${nodes ? `, shifted nodes: ${nodes}` : ""}).`,
       suggestedCheck:
         "Reserve explicit dimensions or container space for late-inserted banners and avoid inserting nodes above existing viewport content.",
     });
@@ -608,7 +1152,15 @@ function buildDiagnostics({ counts, timeline, clsScore, maxLoafDurationMs, dropp
     });
   }
 
-  if (dropped > 0) {
+  if (droppedHighSeverityCount > 0) {
+    diagnostics.push({
+      category: "ring-buffer",
+      severity: "high",
+      observation: `${droppedHighSeverityCount} high-severity fault(s) evicted (${dropped} total overwritten) due to bounded buffer wrap-around.`,
+      suggestedCheck:
+        "Enable Severity-Pinning Deduplicator or increase ring buffer capacity so low-severity noise floods cannot overwrite root faults.",
+    });
+  } else if (dropped > 0) {
     diagnostics.push({
       category: "ring-buffer",
       severity: "medium",
@@ -633,6 +1185,9 @@ function buildDiagnostics({ counts, timeline, clsScore, maxLoafDurationMs, dropp
 
 /**
  * Compiles a deterministic, JSON-serializable fault bundle from ring buffer state and runtime metadata.
+ *
+ * @param {import("./fault-bundle.d.ts").BuildFaultBundleInput} input
+ * @returns {import("./fault-bundle.d.ts").FaultBundle}
  */
 export function buildFaultBundle({
   buffer,
@@ -642,16 +1197,29 @@ export function buildFaultBundle({
   featureSupport = null,
   generatedAt = null,
 }) {
-  const isBufferObject = buffer && typeof buffer.toArray === "function";
-  const timeline = isBufferObject
-    ? buffer.toArray()
+  const isBufferObject = Boolean(
+    buffer && !Array.isArray(buffer) && typeof buffer.toArray === "function"
+  );
+  const ringObj = isBufferObject
+    ? /** @type {import("./fault-bundle.d.ts").RingBuffer} */ (buffer)
+    : null;
+  const timeline = ringObj
+    ? ringObj.toArray()
     : Array.isArray(buffer)
       ? clonePlain(buffer)
       : [];
 
-  const capacity = isBufferObject ? buffer.maxSize : timeline.length;
-  const totalObserved = isBufferObject ? buffer.totalSeen : timeline.length;
-  const dropped = isBufferObject ? buffer.droppedCount : 0;
+  const capacity = ringObj ? ringObj.maxSize : timeline.length;
+  const totalObserved = ringObj ? ringObj.totalSeen : timeline.length;
+  const dropped = ringObj ? ringObj.droppedCount : 0;
+  const droppedHighSeverityCount = ringObj ? ringObj.droppedHighSeverityCount ?? 0 : 0;
+  const deduplicated = ringObj ? ringObj.deduplicatedCount ?? 0 : 0;
+  const policy = ringObj?.policy
+    ? {
+        deduplicate: Boolean(ringObj.policy.deduplicate),
+        pinHighSeverity: Boolean(ringObj.policy.pinHighSeverity),
+      }
+    : { deduplicate: false, pinHighSeverity: false };
 
   const counts = emptyCounts();
   let clsScore = 0;
@@ -712,7 +1280,20 @@ export function buildFaultBundle({
     Math.min(25, consolePenalty) +
     Math.min(10, slowResourcePenalty);
 
-  const score = Math.max(0, Math.min(100, 100 - totalDeduction));
+  const retainedScore = Math.max(0, Math.min(100, 100 - totalDeduction));
+  let score = retainedScore;
+  /** @type {string | null} */
+  let evictionWarning = null;
+
+  if (droppedHighSeverityCount > 0) {
+    // Cap score when high-severity faults were overwritten by FIFO wrap-around so
+    // flooding the buffer with low-severity noise cannot artificially restore health to 90-100.
+    const evictionCap = Math.max(50, 85 - (droppedHighSeverityCount - 1) * 12);
+    score = Math.min(retainedScore, evictionCap);
+    evictionWarning = `${droppedHighSeverityCount} high-severity fault(s) evicted by buffer wrap-around; health score capped at ${evictionCap} to prevent false healthy recovery.`;
+  }
+
+  /** @type {"healthy" | "degraded" | "critical"} */
   const status = score >= 90 ? "healthy" : score >= 60 ? "degraded" : "critical";
 
   return {
@@ -732,6 +1313,9 @@ export function buildFaultBundle({
       retained: timeline.length,
       totalObserved,
       dropped,
+      droppedHighSeverity: droppedHighSeverityCount,
+      deduplicated,
+      policy,
     },
     health: {
       score,
@@ -740,6 +1324,8 @@ export function buildFaultBundle({
       maxLoafDurationMs,
       faultCount,
       severeFaultCount,
+      droppedHighSeverityCount,
+      evictionWarning,
       counts,
     },
     diagnostics: buildDiagnostics({
@@ -748,6 +1334,7 @@ export function buildFaultBundle({
       clsScore,
       maxLoafDurationMs,
       dropped,
+      droppedHighSeverityCount,
     }),
     timeline,
   };

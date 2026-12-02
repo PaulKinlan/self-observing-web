@@ -40,13 +40,19 @@
   </header>
 
   <main id="workbench" tabindex="-1" class="container main-content">
+    <div class="embed-bar" aria-label="Embedded workbench status bar">
+      <span class="embed-bar-title">Self-Observing Web · Live Ring Buffer Workbench</span>
+      <a class="embed-bar-link" href="/" target="_blank" rel="noopener noreferrer">Open full screen &#8599;</a>
+    </div>
+
     <section class="hero">
       <p class="eyebrow">Browser Runtime Telemetry &amp; Automated Diagnostics</p>
       <h1>Self-Observing Web</h1>
       <p class="lede">
         A bounded client-side fault ring buffer driven by native browser observers
         (<code>PerformanceObserver</code>, <code>ReportingObserver</code>, <code>securitypolicyviolation</code>,
-        and instrumented <code>fetch()</code>) that compiles deterministic JSON regression bundles inside the tab.
+        <code>console.error</code>, <code>unhandledrejection</code>, and instrumented <code>fetch()</code>)
+        that compiles deterministic JSON regression bundles inside the tab.
       </p>
     </section>
 
@@ -54,15 +60,15 @@
       <div class="why-callout-grid">
         <div class="why-callout-item">
           <span class="why-label">Hypothesis</span>
-          <p>Capturing <code>PerformanceObserver</code> (LoAF/CLS), <code>ReportingObserver</code>, and failed <code>fetch()</code> events in a bounded ring buffer emits compact JSON fault packets that make transient client regressions reproducible.</p>
+          <p>Capturing <code>PerformanceObserver</code> (LoAF/CLS), <code>ReportingObserver</code>, runtime error handlers, and failed <code>fetch()</code> events in a bounded ring buffer emits compact JSON fault packets that make transient client regressions reproducible.</p>
         </div>
         <div class="why-callout-item">
           <span class="why-label">Confirm Signal</span>
-          <p>Intentional layout shifts, main-thread stalls, HTTP 500s, and CSP blocks appear in causal sequence inside an exportable JSON bundle without unbounded memory growth.</p>
+          <p>Intentional layout shifts, main-thread stalls, HTTP 500s, CSP blocks, and uncaught errors appear in causal sequence inside an exportable JSON bundle without unbounded memory growth.</p>
         </div>
         <div class="why-callout-item">
           <span class="why-label">Falsify Signal</span>
-          <p>Cross-origin frames strip timing/error detail below actionable thresholds, or noise events flood the ring buffer and overwrite the root fault (test with capacity set to 8 slots).</p>
+          <p>Cross-origin opaque frames strip HTTP status and timing fields below actionable thresholds (button 5), or low-severity noise floods overwrite earlier root faults under 8-slot FIFO capacity unless severity-pinning deduplication is enabled.</p>
         </div>
       </div>
     </section>
@@ -82,15 +88,26 @@
           <span id="health-badge" class="status-pill status-ok">Health: 100 / 100 · healthy</span>
           <span id="buffer-usage" class="buffer-pill">Buffer: 0 / 64 slots</span>
           <span id="bundle-size-pill" class="buffer-pill">Bundle: 0.0 KB</span>
-          <div class="capacity-control">
-            <label for="buffer-capacity-select" class="capacity-label">Capacity</label>
-            <select id="buffer-capacity-select" class="capacity-select">
-              <option value="64" selected>64 slots</option>
-              <option value="16">16 slots</option>
-              <option value="8">8 slots (test wrap)</option>
-            </select>
-          </div>
         </div>
+      </div>
+
+      <div class="buffer-toolbar" role="region" aria-label="Ring buffer capacity and eviction controls">
+        <div class="capacity-control">
+          <label for="buffer-capacity-select" class="capacity-label">Capacity</label>
+          <select id="buffer-capacity-select" class="capacity-select">
+            <option value="64" selected>64 slots</option>
+            <option value="16">16 slots</option>
+            <option value="8">8 slots (test wrap)</option>
+          </select>
+        </div>
+        <button type="button" id="btn-trigger-noise-flood" class="btn btn-toolbar">
+          Flood 10 Noisy Events
+        </button>
+        <label class="toggle-control" for="dedup-pin-toggle">
+          <input type="checkbox" id="dedup-pin-toggle" class="toggle-checkbox">
+          <span class="toggle-label">Severity-Pinning Deduplicator</span>
+        </label>
+        <span id="policy-mode-pill" class="policy-pill">Mode: FIFO overwrite</span>
       </div>
 
       <div class="metrics-grid" role="region" aria-label="Live fault summary metrics">
@@ -102,17 +119,22 @@
         <div class="metric-card">
           <span class="metric-label">CLS Score</span>
           <strong id="metric-cls" class="metric-value">0.000</strong>
-          <span id="metric-cls-sub" class="metric-sub">0 un-buffered shifts</span>
+          <span id="metric-cls-sub" class="metric-sub">0 unexpected shifts (!hadRecentInput)</span>
         </div>
         <div class="metric-card">
           <span class="metric-label">Failed Fetches</span>
           <strong id="metric-network" class="metric-value">0</strong>
-          <span id="metric-network-sub" class="metric-sub">HTTP &ge; 400 or fetch error</span>
+          <span id="metric-network-sub" class="metric-sub">HTTP &ge; 400, throw, or opaque</span>
         </div>
         <div class="metric-card">
           <span class="metric-label">CSP Drops</span>
           <strong id="metric-csp" class="metric-value">0</strong>
           <span id="metric-csp-sub" class="metric-sub">connect-src 'self' enforced</span>
+        </div>
+        <div class="metric-card">
+          <span class="metric-label">Runtime Errors</span>
+          <strong id="metric-console" class="metric-value">0</strong>
+          <span id="metric-console-sub" class="metric-sub">console.error / unhandledrejection</span>
         </div>
       </div>
 
@@ -122,7 +144,7 @@
         <div class="controls-panel">
           <h3>Intentional Fault Triggers</h3>
           <p class="panel-note">
-            Trigger any of the four live browser/Worker fault paths below, then inspect the resulting <code>timeline[]</code>, <code>health.score</code>, and <code>diagnostics[]</code> in the JSON Fault Bundle Inspector.
+            Trigger any live browser, cross-origin, or Worker fault path below, then inspect <code>timeline[]</code>, <code>health</code>, and <code>diagnostics[]</code> in the JSON Fault Bundle Inspector.
           </p>
           <div class="trigger-grid">
             <button type="button" id="btn-trigger-loaf" class="btn btn-primary">
@@ -137,11 +159,23 @@
             <button type="button" id="btn-trigger-csp" class="btn btn-primary">
               4. Trigger Blocked CSP Fetch Violation
             </button>
+            <button type="button" id="btn-trigger-opaque" class="btn btn-primary">
+              5. Trigger Cross-Origin Opaque Fault
+            </button>
+            <button type="button" id="btn-trigger-console-error" class="btn btn-primary">
+              6. Trigger console.error Fault
+            </button>
+            <button type="button" id="btn-trigger-rejection" class="btn btn-primary">
+              7. Trigger Unhandled Promise Rejection
+            </button>
+            <button type="button" id="btn-trigger-slow" class="btn btn-secondary">
+              8. Trigger Slow 250ms Resource (/api/fault/slow)
+            </button>
           </div>
 
           <div class="secondary-actions">
-            <button type="button" id="btn-trigger-slow" class="btn btn-secondary">
-              Trigger Slow 250ms Resource (/api/fault/slow)
+            <button type="button" id="btn-check-collector" class="btn btn-secondary">
+              Inspect Edge Collector (/api/report-collector)
             </button>
             <button type="button" id="btn-download-bundle" class="btn btn-accent">
               Download Fault Bundle JSON
@@ -159,7 +193,7 @@
         <div class="sandbox-panel">
           <h3>Layout Shift &amp; Frame Target Stage</h3>
           <p class="panel-note">
-            To clear Chrome's 500ms <code>hadRecentInput</code> exclusion window, button 2 waits 560ms after click before inserting an unreserved banner above the target card below.
+            To clear Blink's 500ms <code>hadRecentInput</code> exclusion window, button 2 waits 560ms after click before inserting an unreserved banner above the target card below.
           </p>
           <div id="cls-stage" class="cls-stage">
             <div id="cls-banner-slot" class="cls-banner-slot"></div>
@@ -200,17 +234,17 @@
           <summary>HTTP Wire &amp; Observer Telemetry Log</summary>
           <div class="wire-panel-body">
             <div class="code-toolbar">
-              <span class="code-caption">Live request/response wire capture and browser observer callbacks</span>
+              <span class="code-caption">Live request/response wire capture, observer callbacks, and edge report collector queries</span>
             </div>
             <pre class="code-view" tabindex="0" aria-label="HTTP wire and observer log"><code id="wire-log-view" data-lang="wire"></code></pre>
           </div>
         </details>
 
         <details class="wire-panel" name="wire">
-          <summary>Active Content-Security-Policy &amp; Observer Setup</summary>
+          <summary>Active Content-Security-Policy &amp; Observer Setup (Live Headers)</summary>
           <div class="wire-panel-body">
             <div class="code-toolbar">
-              <span class="code-caption">Worker response headers and browser observer registration</span>
+              <span class="code-caption">Live HTTP response headers read from <code>HEAD /</code> plus active browser observers</span>
             </div>
             <pre class="code-view" tabindex="0" aria-label="Active CSP and observer configuration"><code id="policy-config-view" data-lang="wire"></code></pre>
           </div>
@@ -223,61 +257,89 @@
         <h2 id="diagram-heading">Runtime Telemetry Flow</h2>
         <span class="section-meta">Zero-dependency pure compiler in <code>/lib/fault-bundle.js</code></span>
       </div>
-      <figure class="diagram-frame">
-        <svg viewBox="0 0 920 228" width="920" height="228" role="img" aria-labelledby="arch-title arch-desc" class="arch-svg">
-          <title id="arch-title">Self-Observing Web Architecture</title>
-          <desc id="arch-desc">Browser Observers (LoAF, CLS, Fetch, CSP) write categorized entries into a bounded 64-slot Ring Buffer, which compiles into an exportable reproduction JSON Fault Bundle.</desc>
 
-          <rect x="8" y="8" width="904" height="212" rx="8" fill="#faf8f4" stroke="#cfc8b8" stroke-width="1.5" />
+      <figure class="diagram-card" aria-labelledby="arch-title">
+        <div class="arch-head">
+          <span class="arch-kicker">Architecture</span>
+          <span id="arch-title" class="arch-heading">Native browser observers &rarr; bounded ring buffer &rarr; JSON fault bundle</span>
+        </div>
 
-          <rect x="28" y="26" width="276" height="176" rx="6" fill="#ffffff" stroke="#161614" stroke-width="1.5" />
-          <text x="44" y="50" fill="#161614" font-family="Inter, system-ui, sans-serif" font-size="13" font-weight="700">Browser Observers</text>
-          <text x="44" y="67" fill="#57534e" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">Native Runtime Instrumentation</text>
+        <div class="arch-origin-zone">
+          <div class="arch-zone-label">Inside Browser Tab · Zero external SDKs · Pure JS compiler (/lib/fault-bundle.js)</div>
+          <div class="arch-flow">
+            <section class="arch-node arch-node-client" aria-label="Browser Observers">
+              <span class="arch-node-tag">Native Runtime</span>
+              <h3 class="arch-node-title">Browser Observers <code class="arch-inline-file">public/app.js</code></h3>
+              <div class="arch-probe-grid">
+                <div class="arch-probe-chip">
+                  <strong>LoAF &ge; 50ms</strong>
+                  <code>long-animation-frame</code>
+                </div>
+                <div class="arch-probe-chip">
+                  <strong>CLS</strong>
+                  <code>layout-shift (!hadRecentInput)</code>
+                </div>
+                <div class="arch-probe-chip">
+                  <strong>Fetch &amp; Opaque</strong>
+                  <code>HTTP &ge; 400 / throws / status=0</code>
+                </div>
+                <div class="arch-probe-chip">
+                  <strong>CSP &amp; Errors</strong>
+                  <code>ReportingObserver / rejections</code>
+                </div>
+              </div>
+            </section>
 
-          <rect x="44" y="80" width="116" height="48" rx="4" fill="#faf8f4" stroke="#cfc8b8" stroke-width="1" />
-          <text x="54" y="100" fill="#161614" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11" font-weight="600">LoAF &ge; 50ms</text>
-          <text x="54" y="117" fill="#57534e" font-family="Inter, system-ui, sans-serif" font-size="10">long-animation-frame</text>
+            <div class="arch-connector" aria-hidden="true">
+              <span class="arch-edge-label">push()</span>
+              <svg class="arch-arrow" viewBox="0 0 24 24" width="20" height="20" fill="none">
+                <path d="M12 4v14m0 0-5-5m5 5 5-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
 
-          <rect x="172" y="80" width="116" height="48" rx="4" fill="#faf8f4" stroke="#cfc8b8" stroke-width="1" />
-          <text x="182" y="100" fill="#161614" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11" font-weight="600">CLS</text>
-          <text x="182" y="117" fill="#57534e" font-family="Inter, system-ui, sans-serif" font-size="10">layout-shift (!input)</text>
+            <section class="arch-node arch-node-broker" aria-label="Bounded Ring Buffer">
+              <span class="arch-node-tag">Bounded Storage</span>
+              <h3 class="arch-node-title">Ring Buffer <code class="arch-inline-file">createRingBuffer(64)</code></h3>
+              <ol class="arch-steps">
+                <li><code>O(1)</code> circular overwrite with resizable capacity (<code>64</code> / <code>16</code> / <code>8</code>) preserving <code>seq</code> and <code>droppedCount</code></li>
+                <li>Optional severity-pinning deduplicator collapses duplicate signatures (<code>occurrences</code>) and pins <code>high</code> faults</li>
+                <li>Tracks lifetime <code>droppedHighSeverityCount</code> so FIFO wrap-around cannot mask evicted critical faults</li>
+              </ol>
+            </section>
 
-          <rect x="44" y="138" width="116" height="48" rx="4" fill="#faf8f4" stroke="#cfc8b8" stroke-width="1" />
-          <text x="54" y="158" fill="#161614" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11" font-weight="600">Fetch</text>
-          <text x="54" y="175" fill="#57534e" font-family="Inter, system-ui, sans-serif" font-size="10">HTTP &ge; 400 / throws</text>
+            <div class="arch-connector" aria-hidden="true">
+              <span class="arch-edge-label">build()</span>
+              <svg class="arch-arrow" viewBox="0 0 24 24" width="20" height="20" fill="none">
+                <path d="M12 4v14m0 0-5-5m5 5 5-5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </div>
 
-          <rect x="172" y="138" width="116" height="48" rx="4" fill="#faf8f4" stroke="#cfc8b8" stroke-width="1" />
-          <text x="182" y="158" fill="#161614" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11" font-weight="600">CSP</text>
-          <text x="182" y="175" fill="#57534e" font-family="Inter, system-ui, sans-serif" font-size="10">ReportingObserver</text>
+            <section class="arch-node arch-node-bundle" aria-label="Exportable JSON Fault Bundle">
+              <span class="arch-status arch-status-bundle">JSON Export</span>
+              <h3 class="arch-node-title">Deterministic Fault Bundle</h3>
+              <div class="arch-json-preview" aria-label="Fault bundle schema preview">
+                <code>"health": { score, status, droppedHighSeverityCount }</code>
+                <code>"buffer": { capacity, retained, dropped, policy }</code>
+                <code>"diagnostics": [ { category, observation, suggestedCheck } ]</code>
+                <code>"timeline": [ { seq, category, severity, detail } ]</code>
+              </div>
+            </section>
+          </div>
+        </div>
 
-          <line x1="304" y1="114" x2="354" y2="114" stroke="#1d4ed8" stroke-width="2" />
-          <polygon points="354,108 366,114 354,120" fill="#1d4ed8" />
-          <text x="311" y="102" fill="#1d4ed8" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10">push()</text>
+        <section class="arch-worker-bar" aria-label="Cloudflare Edge Worker">
+          <div class="arch-worker-head">
+            <h3 class="arch-worker-title">Cloudflare Edge Worker <code class="arch-inline-file">src/worker.ts</code></h3>
+            <span class="arch-worker-badge">Network Edge</span>
+          </div>
+          <p class="arch-worker-desc">
+            Emits strict CSP and absolute <code>Reporting-Endpoints</code> on <code>GET/HEAD /</code>, serves real fault endpoints (<code>/api/fault/500</code>, <code>/api/fault/slow</code>, <code>/api/fault/opaque-frame</code>, <code>/api/fault/opaque-resource</code>), and stores recent <code>POST /api/report-collector</code> batches (64 KiB cap) inspectable at <code>GET /api/report-collector/recent</code>.
+          </p>
+        </section>
 
-          <rect x="368" y="42" width="222" height="144" rx="6" fill="#ffffff" stroke="#161614" stroke-width="1.5" />
-          <text x="384" y="68" fill="#161614" font-family="Inter, system-ui, sans-serif" font-size="13" font-weight="700">Ring Buffer</text>
-          <text x="384" y="86" fill="#57534e" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">createRingBuffer(64)</text>
-
-          <rect x="384" y="100" width="190" height="32" rx="4" fill="#f6f3ec" stroke="#cfc8b8" stroke-width="1" />
-          <text x="394" y="120" fill="#161614" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">O(1) circular overwrite</text>
-
-          <rect x="384" y="140" width="190" height="32" rx="4" fill="#f6f3ec" stroke="#cfc8b8" stroke-width="1" />
-          <text x="394" y="160" fill="#161614" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">seq · category · detail</text>
-
-          <line x1="590" y1="114" x2="640" y2="114" stroke="#0f766e" stroke-width="2" />
-          <polygon points="640,108 652,114 640,120" fill="#0f766e" />
-          <text x="597" y="102" fill="#0f766e" font-family="JetBrains Mono, ui-monospace, monospace" font-size="10">build()</text>
-
-          <rect x="654" y="26" width="238" height="176" rx="6" fill="#18181b" stroke="#161614" stroke-width="1.5" />
-          <text x="670" y="52" fill="#f4f4f5" font-family="Inter, system-ui, sans-serif" font-size="13" font-weight="700">Exportable Repro</text>
-          <text x="670" y="70" fill="#f4f4f5" font-family="Inter, system-ui, sans-serif" font-size="13" font-weight="700">JSON Fault Bundle</text>
-          <text x="670" y="96" fill="#93c5fd" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">{</text>
-          <text x="684" y="114" fill="#86efac" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">"health": { score, status },</text>
-          <text x="684" y="132" fill="#fcd34d" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">"buffer": { retained, dropped },</text>
-          <text x="684" y="150" fill="#fda4af" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">"diagnostics": [ ... ],</text>
-          <text x="684" y="168" fill="#f4f4f5" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">"timeline": [ ... ]</text>
-          <text x="670" y="186" fill="#93c5fd" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11">}</text>
-        </svg>
+        <figcaption>
+          All observers and ring-buffer serialization run inside the browser tab without third-party telemetry SDKs. Cross-origin opaque frames without <code>Timing-Allow-Origin</code> demonstrate where browser isolation strips timing and HTTP status detail.
+        </figcaption>
       </figure>
     </section>
 
@@ -285,12 +347,13 @@
       <div class="blueprint-header">
         <span class="blueprint-eyebrow">How This Is Set Up</span>
         <h2>Native Observers Feeding a Bounded Ring Buffer</h2>
-        <p class="blueprint-intro">Browser observers capture transient main-thread animation stalls, layout shifts, CSP violations, and failed <code>fetch()</code> calls into a fixed-capacity ring buffer that exports a deterministic JSON fault bundle.</p>
+        <p class="blueprint-intro">Browser observers capture transient main-thread animation stalls, layout shifts, CSP violations, runtime errors, and failed <code>fetch()</code> calls into a fixed-capacity ring buffer that exports a deterministic JSON fault bundle.</p>
         <div class="blueprint-files" aria-label="Implementation source files">
           <span class="blueprint-files-label">Source files:</span>
           <a class="blueprint-file-link" href="https://github.com/PaulKinlan/self-observing-web/blob/main/public/index.html" target="_blank" rel="noopener noreferrer">public/index.html</a>
           <a class="blueprint-file-link" href="https://github.com/PaulKinlan/self-observing-web/blob/main/public/lib/fault-bundle.js" target="_blank" rel="noopener noreferrer">public/lib/fault-bundle.js</a>
           <a class="blueprint-file-link" href="https://github.com/PaulKinlan/self-observing-web/blob/main/public/app.js" target="_blank" rel="noopener noreferrer">public/app.js</a>
+          <a class="blueprint-file-link" href="https://github.com/PaulKinlan/self-observing-web/blob/main/public/opaque-probe.js" target="_blank" rel="noopener noreferrer">public/opaque-probe.js</a>
           <a class="blueprint-file-link" href="https://github.com/PaulKinlan/self-observing-web/blob/main/src/worker.ts" target="_blank" rel="noopener noreferrer">src/worker.ts</a>
         </div>
       </div>
@@ -309,6 +372,7 @@
           <span class="blueprint-col-label blueprint-label-future">In-tab ring buffer (this app)</span>
           <pre class="code-view blueprint-code" tabindex="0"><code data-lang="js">// Native observer pipeline (public/app.js + public/lib/fault-bundle.js)
 const ringBuffer = createRingBuffer(64);
+ringBuffer.setPolicy({ deduplicate: true, pinHighSeverity: true });
 
 new PerformanceObserver((list) =&gt; {
   for (const entry of list.getEntries()) {
@@ -327,7 +391,7 @@ const bundle = buildFaultBundle({ buffer: ringBuffer, url: location.href, featur
       </div>
       <details class="blueprint-details blueprint-setup" open>
         <summary>Page Setup: Ring Buffer Schema, Observers &amp; Worker Headers</summary>
-        <p class="blueprint-setup-note">Strict <code>style-src 'self'</code> DOM layout in <code>public/index.html</code>, pure ring buffer and <code>FaultBundle</code> schema in <code>public/lib/fault-bundle.js</code>, observer + <code>fetch()</code> bootstrap in <code>public/app.js</code>, and <code>REPORTING_ENDPOINTS</code> in <code>src/worker.ts</code>.</p>
+        <p class="blueprint-setup-note">Strict <code>style-src 'self'</code> DOM layout in <code>public/index.html</code>, pure ring buffer with <code>resize()</code> and severity-pinning deduplication in <code>public/lib/fault-bundle.js</code>, observer + <code>fetch()</code> bootstrap in <code>public/app.js</code>, and absolute <code>Reporting-Endpoints</code> + bounded report storage in <code>src/worker.ts</code>.</p>
         <pre class="code-view blueprint-code" tabindex="0"><code data-lang="js">&lt;!-- 1. Page HTML Setup (public/index.html; strict style-src 'self', zero inline styles) --&gt;
 &lt;link rel="stylesheet" href="/styles.css"&gt;
 &lt;span id="health-badge" class="status-pill status-ok"&gt;Health: 100 / 100 · healthy&lt;/span&gt;
@@ -340,14 +404,15 @@ const bundle = buildFaultBundle({ buffer: ringBuffer, url: location.href, featur
 // 2. Concrete Fault Bundle &amp; Ring-Buffer Entry Schema (public/lib/fault-bundle.js)
 export const DEFAULT_RING_BUFFER_SIZE = 64;
 export const FAULT_CATEGORIES = Object.freeze(["loaf", "cls", "network-error", "csp-violation", "console-error"]);
-// ringBuffer.push(event) writes an O(1) slot entry:
-// { seq, category, severity: "low"|"medium"|"high", atMs, timestamp, summary, detail }
+// ringBuffer.push(event) writes an O(1) slot entry (or collapses duplicates with occurrences++):
+// { seq, category, severity: "low"|"medium"|"high", atMs, timestamp, summary, detail, occurrences? }
+// ringBuffer.resize(8) preserves existing seq, totalSeen, droppedCount, and droppedHighSeverityCount.
 // buildFaultBundle({ buffer, url, userAgent, viewport, featureSupport }) returns:
 // {
 //   schemaVersion: "1.0.0", generatedAt,
 //   environment: { url, userAgent, viewport, featureSupport },
-//   buffer:      { capacity: 64, retained, totalObserved, dropped },
-//   health:      { score, status: "healthy"|"degraded"|"critical", clsScore, maxLoafDurationMs, faultCount, severeFaultCount, counts },
+//   buffer:      { capacity, retained, totalObserved, dropped, droppedHighSeverity, deduplicated, policy },
+//   health:      { score, status, clsScore, maxLoafDurationMs, faultCount, severeFaultCount, droppedHighSeverityCount, evictionWarning, counts },
 //   diagnostics: [{ category, severity, observation, suggestedCheck }],
 //   timeline:    [{ seq, category, severity, atMs, timestamp, summary, detail }]
 // }
@@ -363,15 +428,15 @@ new PerformanceObserver((list) =&gt; {
 new ReportingObserver((reports) =&gt; handleReportingObserverBatch(reports), {
   types: ["csp-violation", "deprecation", "intervention"], buffered: true,
 }).observe();
-const nativeFetch = window.fetch.bind(window);
-window.fetch = async (input, init) =&gt; { /* records status &gt;= 400 or thrown errors via classifyFetchOutcome() */ };
-// src/worker.ts emits:
+// src/worker.ts emits live headers inspected via HEAD /:
 //   Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; ... report-to csp-endpoint;
-//   Reporting-Endpoints: csp-endpoint="/api/report-collector"  (POST -&gt; 204, max 64 KiB body)</code></pre>
+//   Reporting-Endpoints: csp-endpoint="${origin}/api/report-collector"
+//   POST /api/report-collector -&gt; 204 (stores bounded 20-batch ring, 64 KiB cap)
+//   GET  /api/report-collector/recent -&gt; 200 JSON of recent batches received by this isolate</code></pre>
       </details>
       <details class="blueprint-details">
         <summary>Edge &amp; Browser Protocol Contract</summary>
-        <pre class="code-view blueprint-code" tabindex="0"><code data-lang="js">// public/app.js: buffered PerformanceObserver + fetch() wrapper + edge Reporting-Endpoints
+        <pre class="code-view blueprint-code" tabindex="0"><code data-lang="js">// public/app.js: buffered PerformanceObserver + fetch() wrapper + live HEAD / header reflection
 new PerformanceObserver((list) =&gt; {
   for (const entry of list.getEntries()) recordTelemetry(classifyPerformanceEntry(entry));
 }).observe({ type: "layout-shift", buffered: true });
@@ -383,9 +448,9 @@ window.fetch = async (input, init) =&gt; {
   if (res.status &gt;= 400) recordTelemetry(classifyFetchOutcome({ url: res.url, status: res.status }));
   return res;
 };
-// Edge Worker (src/worker.ts) emits strict CSP + Reporting-Endpoints:
+// Edge Worker (src/worker.ts) emits strict CSP + absolute Reporting-Endpoints:
 // Content-Security-Policy: ... style-src 'self'; ... report-to csp-endpoint;
-// Reporting-Endpoints: csp-endpoint="/api/report-collector"</code></pre>
+// Reporting-Endpoints: csp-endpoint="${origin}/api/report-collector"</code></pre>
       </details>
       <div class="blueprint-shifts">
         <div class="blueprint-shift-card">
@@ -394,11 +459,11 @@ window.fetch = async (input, init) =&gt; {
         </div>
         <div class="blueprint-shift-card">
           <span class="blueprint-shift-label">What becomes explicit</span>
-          <p><code>PerformanceObserver</code> subscriptions (<code>long-animation-frame</code>, <code>layout-shift</code>, <code>resource</code>), <code>ReportingObserver</code> CSP batches under <code>style-src 'self'</code>, and deterministic <code>buildFaultBundle()</code> serialization.</p>
+          <p><code>PerformanceObserver</code> subscriptions (<code>long-animation-frame</code>, <code>layout-shift</code>, <code>resource</code>), <code>ReportingObserver</code> CSP batches under <code>style-src 'self'</code>, eviction-aware health scoring, and deterministic <code>buildFaultBundle()</code> serialization.</p>
         </div>
         <div class="blueprint-shift-card">
           <span class="blueprint-shift-label">Platform gaps remaining</span>
-          <p><code>long-animation-frame</code> and <code>ReportingObserver</code> remain Chromium-centric (requiring <code>longtask</code> and <code>securitypolicyviolation</code> fallbacks), and <code>window.fetch</code> still requires wrapping because no passive FetchObserver exists.</p>
+          <p><code>long-animation-frame</code> and <code>ReportingObserver</code> remain Chromium-centric (requiring <code>longtask</code> and <code>securitypolicyviolation</code> fallbacks), cross-origin opaque frames redact timing/status without <code>Timing-Allow-Origin</code>, and <code>window.fetch</code> still requires wrapping because no passive FetchObserver exists.</p>
         </div>
       </div>
     </section>
