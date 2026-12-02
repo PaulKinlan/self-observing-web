@@ -14,10 +14,10 @@
       <nav aria-label="Breadcrumb and references" class="topbar-nav">
         <ul class="breadcrumb-list">
           <li>
-            <a href="https://aifoc.us/please-mind-the-model-gap/">aifoc.us / please-mind-the-model-gap</a>
+            <a href="https://aifoc.us/please-mind-the-model-gap/" target="_blank" rel="noopener noreferrer">aifoc.us / please-mind-the-model-gap</a>
           </li>
           <li>
-            <a href="https://aifoc.us/the-browser-is-the-sandbox/">the-browser-is-the-sandbox</a>
+            <a href="https://aifoc.us/the-browser-is-the-sandbox/" target="_blank" rel="noopener noreferrer">the-browser-is-the-sandbox</a>
           </li>
           <li aria-current="page">self-observing-web</li>
         </ul>
@@ -46,29 +46,26 @@
     </div>
 
     <section class="hero">
-      <p class="eyebrow">Browser Runtime Telemetry &amp; Automated Diagnostics</p>
+      <p class="eyebrow">Built-In Browser Telemetry · Zero-SDK Fault Ring Buffer</p>
       <h1>Self-Observing Web</h1>
       <p class="lede">
-        A bounded client-side fault ring buffer driven by native browser observers
-        (<code>PerformanceObserver</code>, <code>ReportingObserver</code>, <code>securitypolicyviolation</code>,
-        <code>console.error</code>, <code>unhandledrejection</code>, and instrumented <code>fetch()</code>)
-        that compiles deterministic JSON regression bundles inside the tab.
+        Capture main-thread freezes (<a href="https://developer.mozilla.org/en-US/docs/Web/API/PerformanceLongAnimationFrameTiming" target="_blank" rel="noopener noreferrer">Long Animation Frames</a>), unexpected layout jumps (<a href="https://web.dev/articles/cls" target="_blank" rel="noopener noreferrer">CLS</a>), HTTP 500 failures, CSP blocks, and uncaught errors using native browser observers (<a href="https://developer.mozilla.org/en-US/docs/Web/API/PerformanceObserver" target="_blank" rel="noopener noreferrer"><code>PerformanceObserver</code></a> and <a href="https://developer.mozilla.org/en-US/docs/Web/API/ReportingObserver" target="_blank" rel="noopener noreferrer"><code>ReportingObserver</code></a>)—packed into a fixed-size ring buffer and exported as one compact JSON fault bundle.
       </p>
     </section>
 
-    <section class="why-callout" aria-label="Problem statement and falsifiable hypothesis">
+    <section class="why-callout" aria-label="Why this matters, what this opens up, and how the tests work">
       <div class="why-callout-grid">
         <div class="why-callout-item">
-          <span class="why-label">Hypothesis</span>
-          <p>Capturing <code>PerformanceObserver</code> (LoAF/CLS), <code>ReportingObserver</code>, runtime error handlers, and failed <code>fetch()</code> events in a bounded ring buffer emits compact JSON fault packets that make transient client regressions reproducible.</p>
+          <span class="why-label">Why this matters</span>
+          <p>UI freezes, layout shifts, blocked requests, and failed fetches happen inside users' live tabs and disappear before anyone opens DevTools. Without structured client evidence, developers and coding tools are left guessing from screenshots.</p>
         </div>
         <div class="why-callout-item">
-          <span class="why-label">Confirm Signal</span>
-          <p>Intentional layout shifts, main-thread stalls, HTTP 500s, CSP blocks, and uncaught errors appear in causal sequence inside an exportable JSON bundle without unbounded memory growth.</p>
+          <span class="why-label">What this opens up</span>
+          <p>Portable client fault telemetry without heavyweight third-party SDKs. Native observers feed a bounded ring buffer that compiles one deterministic JSON fault packet small enough to attach to an issue tracker or paste directly into a debugging workflow.</p>
         </div>
         <div class="why-callout-item">
-          <span class="why-label">Falsify Signal</span>
-          <p>Cross-origin opaque frames strip HTTP status and timing fields below actionable thresholds (button 5), or low-severity noise floods overwrite earlier root faults under 8-slot FIFO capacity unless severity-pinning deduplication is enabled.</p>
+          <span class="why-label">How the tests work</span>
+          <p>Trigger live faults below—including a 120ms main-thread stall, a real HTTP 500, a blocked CSP fetch, and a cross-origin opaque failure—then shrink capacity to 8 slots and run a 10-event noise flood to see how severity-pinning deduplication protects critical faults.</p>
         </div>
       </div>
     </section>
@@ -83,11 +80,29 @@
 
     <section aria-labelledby="telemetry-heading" class="section-block">
       <div class="section-head">
-        <h2 id="telemetry-heading">Live Telemetry &amp; Fault Triggers</h2>
+        <div>
+          <h2 id="telemetry-heading">Live Telemetry &amp; Fault Triggers</h2>
+          <p class="section-sub">Trigger real browser faults below and watch native observers record them into a fixed-size ring buffer without third-party SDKs.</p>
+        </div>
         <div class="health-summary">
           <span id="health-badge" class="status-pill status-ok">Health: 100 / 100 · healthy</span>
           <span id="buffer-usage" class="buffer-pill">Buffer: 0 / 64 slots</span>
           <span id="bundle-size-pill" class="buffer-pill">Bundle: 0.0 KB</span>
+        </div>
+      </div>
+
+      <div class="quick-guide" aria-label="3 things to try">
+        <div class="quick-guide-item">
+          <strong>1. Record real faults</strong>
+          <span>Click buttons 1–4 below to trigger a 120ms freeze, a layout shift, an HTTP 500, and a CSP block—then inspect the JSON bundle.</span>
+        </div>
+        <div class="quick-guide-item">
+          <strong>2. Test buffer wrap &amp; pinning</strong>
+          <span>Switch Capacity to <code>8 slots</code>, trigger an HTTP 500, and click <em>Flood 10 Noisy Events</em> with and without <em>Severity-Pinning Deduplicator</em>.</span>
+        </div>
+        <div class="quick-guide-item">
+          <strong>3. Hit the cross-origin blind spot</strong>
+          <span>Click button 5 (<em>Cross-Origin Opaque Fault</em>) to see how browser isolation hides HTTP status and timing without <code>Timing-Allow-Origin</code>.</span>
         </div>
       </div>
 
@@ -214,8 +229,11 @@
 
     <section id="inspector-section" aria-labelledby="inspector-heading" class="section-block">
       <div class="section-head">
-        <h2 id="inspector-heading">Code &amp; Fault Bundle Inspector</h2>
-        <span class="section-meta">Mutually exclusive native <code>&lt;details name="wire"&gt;</code> panels</span>
+        <div>
+          <h2 id="inspector-heading">Code &amp; Fault Bundle Inspector</h2>
+          <p class="section-sub">Inspect the live JSON packet, raw observer/network wire trace, and active HTTP CSP/Reporting headers from this session.</p>
+        </div>
+        <span class="section-meta">Switch panels with native <code>&lt;details name="wire"&gt;</code></span>
       </div>
 
       <div class="inspector-accordion">
@@ -467,14 +485,32 @@ window.fetch = async (input, init) =&gt; {
         </div>
       </div>
     </section>
+
+    <details class="glossary-panel">
+      <summary>Key terms &amp; further reading</summary>
+      <dl class="glossary-list">
+        <dt><a href="https://developer.mozilla.org/en-US/docs/Web/API/PerformanceLongAnimationFrameTiming" target="_blank" rel="noopener noreferrer">Long Animation Frames (LoAF)</a></dt>
+        <dd>Browser timing entries reported whenever a rendering frame takes 50 ms or longer, pinpointing scripts that freeze the main thread.</dd>
+        <dt><a href="https://web.dev/articles/cls" target="_blank" rel="noopener noreferrer">Cumulative Layout Shift (CLS)</a></dt>
+        <dd>A stability metric measuring how far visible page elements unexpectedly jump when unreserved content loads above them.</dd>
+        <dt><a href="https://developer.mozilla.org/en-US/docs/Web/API/ReportingObserver" target="_blank" rel="noopener noreferrer"><code>ReportingObserver</code></a></dt>
+        <dd>A built-in browser API that delivers Content-Security-Policy violations, deprecations, and browser interventions to page scripts.</dd>
+        <dt><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Reporting-Endpoints" target="_blank" rel="noopener noreferrer"><code>Reporting-Endpoints</code> header</a></dt>
+        <dd>An HTTP response header telling the browser where to POST structured violation and crash report batches in the background.</dd>
+        <dt><a href="https://en.wikipedia.org/wiki/Circular_buffer" target="_blank" rel="noopener noreferrer">Ring buffer &amp; severity pinning</a></dt>
+        <dd>A fixed-size circular queue that caps memory usage; severity pinning keeps high-impact faults from being overwritten by noisy low-severity bursts.</dd>
+        <dt><a href="https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Headers/Timing-Allow-Origin" target="_blank" rel="noopener noreferrer"><code>Timing-Allow-Origin</code> &amp; opaque responses</a></dt>
+        <dd>Without explicit cross-origin headers, the browser strips HTTP status codes and fine-grained timing from third-party fetches and frames.</dd>
+      </dl>
+    </details>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
       <p>
         Self-Observing Web · Edge Worker + Native Browser Telemetry ·
-        <a href="https://aifoc.us/please-mind-the-model-gap/">please-mind-the-model-gap</a> ·
-        <a href="https://aifoc.us/the-browser-is-the-sandbox/">the-browser-is-the-sandbox</a>
+        <a href="https://aifoc.us/please-mind-the-model-gap/" target="_blank" rel="noopener noreferrer">please-mind-the-model-gap</a> ·
+        <a href="https://aifoc.us/the-browser-is-the-sandbox/" target="_blank" rel="noopener noreferrer">the-browser-is-the-sandbox</a>
       </p>
     </div>
   </footer>
